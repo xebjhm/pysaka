@@ -1162,3 +1162,51 @@ async def test_sync_member_changed_member_block_still_rewrites_messages_json(syn
 
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert stored["member"]["portrait"] == "b"
+
+
+@pytest.mark.asyncio
+async def test_sync_member_new_message_after_a_skipped_write_is_written_and_notified(sync_manager):
+    """A skipped write must not swallow the next real change, nor notify on a no-op."""
+    group = {"id": 1, "name": "Grp", "subscription": {"state": "active"}}
+    member = {"id": 10, "name": "Mem", "portrait": "url"}
+    notify = MagicMock()
+    sync_manager.client.get_messages.return_value = _two_messages()
+    await sync_manager.sync_member(AsyncMock(), group, member, [], on_new_messages=notify)
+    assert notify.call_count == 1 and notify.call_args.args[0]["initial_sync"] is True
+
+    await sync_manager.sync_member(AsyncMock(), group, member, [], on_new_messages=notify)  # no-op
+    assert notify.call_count == 1
+
+    grown = _two_messages() + [
+        {"id": 103, "type": "text", "text": "New", "member_id": 10, "published_at": "2023-01-01T12:00:00Z"}
+    ]
+    sync_manager.client.get_messages.return_value = grown
+    await sync_manager.sync_member(AsyncMock(), group, member, [], on_new_messages=notify)
+
+    path = sync_manager.output_dir / "messages" / "1 Grp" / "10 Mem" / "messages.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert [m["id"] for m in stored["messages"]] == [101, 102, 103]
+    assert stored["total_messages"] == 3
+    assert sync_manager.sync_state["1_10"]["last_message_id"] == 103
+    assert notify.call_count == 2
+    info, new = notify.call_args.args
+    assert info["initial_sync"] is False and [m["id"] for m in new] == [103]
+
+
+@pytest.mark.asyncio
+async def test_sync_member_keeps_local_media_metadata_without_rewriting(sync_manager):
+    """Fields only the app derives (width/height) are carried over by the merge, so a
+    sync after they were stored still sees an unchanged archive and leaves it alone."""
+    group = {"id": 1, "name": "Grp", "subscription": {"state": "active"}}
+    member = {"id": 10, "name": "Mem", "portrait": "url"}
+    sync_manager.client.get_messages.return_value = _two_messages()
+    await sync_manager.sync_member(AsyncMock(), group, member, [])
+    path = sync_manager.output_dir / "messages" / "1 Grp" / "10 Mem" / "messages.json"
+    assert SyncManager.update_message_fields_sync(path, 102, {"width": 640, "height": 480})
+    before = (path.stat().st_mtime_ns, path.read_bytes())
+
+    await sync_manager.sync_member(AsyncMock(), group, member, [])
+
+    assert (path.stat().st_mtime_ns, path.read_bytes()) == before
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["messages"][1]["width"] == 640
