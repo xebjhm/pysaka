@@ -739,7 +739,8 @@ class SyncManager:
         The member's ``messages.json`` is written only when its content other than
         ``exported_at`` changes. The cursor is inclusive, so every sync re-reads the
         newest message; when that brings nothing new or changed, the file and its
-        modification time stay as they were (the cursor state is still saved).
+        modification time stay as they were (the cursor state is still saved), so
+        ``exported_at`` records the last change to the archive, not the last sync.
 
         If a room or member folder left under an old name cannot be renamed
         (``OSError``, e.g. a file locked on Windows), a warning with group id,
@@ -1746,7 +1747,7 @@ class SyncManager:
                 # The inclusive cursor re-reads the newest message on every sync.
                 # When the archive is otherwise identical, keep the file as it is:
                 # a rewrite with only a new exported_at changes its mtime, which
-                # readers take as new content (the app's stat-based ETag).
+                # readers take as new content (e.g. a stat-based HTTP ETag).
                 if isinstance(current, dict) and _without_exported_at(current) == _without_exported_at(export_data):
                     logger.debug("messages.json unchanged; write skipped", member_id=mid, group_id=gid)
                     return None, (merged, new_msgs, initial)
