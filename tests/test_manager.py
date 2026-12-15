@@ -1102,3 +1102,63 @@ def test_member_dir_path_matches_sync_layout(sync_manager):
     group, member = {"id": 1, "name": "G/rp"}, {"id": 10, "name": "メ:ンバー"}
     path = sync_manager._member_dir_path(group, member)
     assert path == sync_manager.output_dir / "messages" / "1 G_rp" / "10 メ_ンバー"
+
+
+def _two_messages() -> list[dict]:
+    return [
+        {"id": 101, "type": "text", "text": "Hello", "member_id": 10, "published_at": "2023-01-01T10:00:00Z"},
+        {"id": 102, "type": "text", "text": "Bye", "member_id": 10, "published_at": "2023-01-01T11:00:00Z"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sync_member_no_change_does_not_rewrite_messages_json(sync_manager):
+    """The cursor filter is inclusive, so every sync re-reads the newest message.
+    When nothing in the archive changed, messages.json must stay untouched: a
+    rewrite with only a new ``exported_at`` changes the file's mtime, which
+    readers (e.g. a stat-based HTTP ETag) take as new content."""
+    group = {"id": 1, "name": "Grp", "subscription": {"state": "active"}}
+    member = {"id": 10, "name": "Mem", "portrait": "url"}
+    sync_manager.client.get_messages.return_value = _two_messages()
+    assert await sync_manager.sync_member(AsyncMock(), group, member, []) == 2
+    path = sync_manager.output_dir / "messages" / "1 Grp" / "10 Mem" / "messages.json"
+    before = (path.stat().st_mtime_ns, path.read_bytes())
+    state_before = dict(sync_manager.sync_state["1_10"])
+
+    await sync_manager.sync_member(AsyncMock(), group, member, [])
+
+    assert (path.stat().st_mtime_ns, path.read_bytes()) == before
+    assert sync_manager.sync_state["1_10"]["last_message_id"] == state_before["last_message_id"]
+    assert sync_manager.sync_state["1_10"]["total_messages"] == 2
+
+
+@pytest.mark.asyncio
+async def test_sync_member_changed_message_still_rewrites_messages_json(sync_manager):
+    """A re-read message whose server fields changed must still be written."""
+    group = {"id": 1, "name": "Grp", "subscription": {"state": "active"}}
+    member = {"id": 10, "name": "Mem", "portrait": "url"}
+    sync_manager.client.get_messages.return_value = _two_messages()
+    await sync_manager.sync_member(AsyncMock(), group, member, [])
+    path = sync_manager.output_dir / "messages" / "1 Grp" / "10 Mem" / "messages.json"
+
+    changed = _two_messages()
+    changed[1]["is_favorite"] = True
+    sync_manager.client.get_messages.return_value = changed
+    await sync_manager.sync_member(AsyncMock(), group, member, [])
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["messages"][1]["is_favorite"] is True
+
+
+@pytest.mark.asyncio
+async def test_sync_member_changed_member_block_still_rewrites_messages_json(sync_manager):
+    """A new portrait URL (member block) is a change even with no message change."""
+    group = {"id": 1, "name": "Grp", "subscription": {"state": "active"}}
+    sync_manager.client.get_messages.return_value = _two_messages()
+    await sync_manager.sync_member(AsyncMock(), group, {"id": 10, "name": "Mem", "portrait": "a"}, [])
+    path = sync_manager.output_dir / "messages" / "1 Grp" / "10 Mem" / "messages.json"
+
+    await sync_manager.sync_member(AsyncMock(), group, {"id": 10, "name": "Mem", "portrait": "b"}, [])
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["member"]["portrait"] == "b"
