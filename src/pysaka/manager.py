@@ -73,6 +73,11 @@ def _error_origin(exc: BaseException) -> dict[str, str]:
     return out
 
 
+def _without_exported_at(export: dict[str, Any]) -> dict[str, Any]:
+    """``export`` (a ``messages.json`` document) without its ``exported_at`` stamp."""
+    return {k: v for k, v in export.items() if k != "exported_at"}
+
+
 def _is_skipped_empty(msg: dict[str, Any]) -> bool:
     """True for a raw API message that ``prepare_messages`` skips instead of storing.
 
@@ -730,6 +735,11 @@ class SyncManager:
         left under an old room name) is renamed to the current name instead of
         creating a second folder, and ``media_file`` paths into the old folder are
         rewritten in the affected ``messages.json`` files.
+
+        The member's ``messages.json`` is written only when its content other than
+        ``exported_at`` changes. The cursor is inclusive, so every sync re-reads the
+        newest message; when that brings nothing new or changed, the file and its
+        modification time stay as they were (the cursor state is still saved).
 
         If a room or member folder left under an old name cannot be renamed
         (``OSError``, e.g. a file locked on Windows), a warning with group id,
@@ -1733,6 +1743,13 @@ class SyncManager:
                 # First write of this member's archive (file absent, not merely
                 # unreadable); evaluated under the lock like the merge itself.
                 initial = current is None and not existing_file.exists()
+                # The inclusive cursor re-reads the newest message on every sync.
+                # When the archive is otherwise identical, keep the file as it is:
+                # a rewrite with only a new exported_at changes its mtime, which
+                # readers take as new content (the app's stat-based ETag).
+                if isinstance(current, dict) and _without_exported_at(current) == _without_exported_at(export_data):
+                    logger.debug("messages.json unchanged; write skipped", member_id=mid, group_id=gid)
+                    return None, (merged, new_msgs, initial)
                 return export_data, (merged, new_msgs, initial)
 
             wrote, (merged, new_msgs, initial_sync) = await asyncio.to_thread(
