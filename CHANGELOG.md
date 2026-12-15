@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `SyncManager.sync_member` no longer rewrites the member's `messages.json`
+  when a sync brings nothing new or changed. Before, every sync rewrote it with
+  only a new `exported_at` (the inclusive cursor re-reads the newest message),
+  so its modification time changed and readers that key on it (such as an HTTP
+  `ETag` built from the file's stat) treated the archive as new content.
+
 ## [0.4.9] - 2026-11-26
 
 ### Added
