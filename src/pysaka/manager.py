@@ -31,6 +31,12 @@ from .utils import (
 
 logger = structlog.get_logger()
 
+# How many ``<name>.corrupt-<UTC>`` copies of one ``messages.json`` or ``sync_state.json``
+# are kept (see ``SyncManager._prune_corrupt_copies``).
+_MAX_CORRUPT_COPIES = 5
+# Reads of ``sync_state.json`` before it counts as unreadable (antivirus/indexer locks on Windows).
+_STATE_READ_ATTEMPTS = 3
+
 # Server states where the member withdrew the post, which legitimately strips its
 # media (confirmed via the live timeline probe). ANY OTHER non-"published" state is
 # treated as a potential real gap and surfaced in `unresolved`, so completeness is
@@ -124,6 +130,9 @@ class SyncManager:
         self.output_dir = output_dir
         self.state_file = output_dir / "sync_state.json"
         self.sync_state: dict[str, dict[str, Any]] = {}
+        # What went wrong with sync_state.json at the last load (see load_sync_state):
+        # None, "unreadable" (saves are refused) or "corrupt" (kept aside, started empty).
+        self.sync_state_problem: Optional[Literal["unreadable", "corrupt"]] = None
         # member id -> /members/{id} result for this manager's lifetime (None = unknown)
         self._member_cache: dict[int, Optional[dict[str, Any]]] = {}
         # sync_state key -> deferred completion waiting for finalize_deferred_media:
@@ -135,16 +144,57 @@ class SyncManager:
         self.load_sync_state()
 
     def load_sync_state(self) -> None:
-        """Load synchronization state from JSON file."""
-        if self.state_file.exists():
+        """Load synchronization state from JSON file.
+
+        A file that exists but gives no state is never lost to the next save, and
+        ``sync_state_problem`` says what happened (None after a good load or when
+        there is no file, i.e. opening it raised ``FileNotFoundError``):
+
+        - ``"corrupt"``: it is not a JSON object. It is renamed to
+          ``sync_state.json.corrupt-<UTC timestamp>`` and the state starts empty.
+        - ``"unreadable"``: reading it failed (any other ``OSError``, tried
+          ``_STATE_READ_ATTEMPTS`` times), or renaming a corrupt one did. The state
+          is empty in memory and :meth:`save_sync_state` refuses to write until a
+          later call of this method succeeds.
+        """
+        # No exists() check: it also answers False for e.g. a drive that is not ready,
+        # and the next save would then replace the stored cursors.
+        self.sync_state_problem = None
+        kept_as: Optional[str] = None
+        for attempt in range(1, _STATE_READ_ATTEMPTS + 1):
             try:
                 with open(self.state_file, encoding="utf-8") as f:
-                    self.sync_state = json.load(f)
-            except Exception as e:
-                logger.error(
-                    "Failed to load sync state", file=_short_path(self.state_file), error_type=type(e).__name__
-                )
-                self.sync_state = {}
+                    state = json.load(f)
+                if not isinstance(state, dict):
+                    raise ValueError("not_an_object")
+                self.sync_state = state
+                self.sync_state_problem = None  # an earlier attempt may have failed
+                return
+            except FileNotFoundError:
+                self.sync_state_problem = None
+                return
+            except ValueError as e:
+                error_type = type(e).__name__
+                try:
+                    kept_as = self._move_corrupt_aside(self.state_file).name
+                    self.sync_state_problem = "corrupt"
+                    self._prune_corrupt_copies(self.state_file)
+                except OSError:
+                    self.sync_state_problem = "unreadable"
+                break
+            except OSError as e:
+                error_type = type(e).__name__
+                self.sync_state_problem = "unreadable"
+                if attempt < _STATE_READ_ATTEMPTS:
+                    time.sleep(0.05 * attempt)
+        self.sync_state = {}
+        logger.error(
+            "Failed to load sync state",
+            file=_short_path(self.state_file),
+            error_type=error_type,
+            problem=self.sync_state_problem,
+            kept_as=kept_as,
+        )
 
     def save_sync_state(self) -> bool:
         """Save synchronization state to JSON file (atomic write).
@@ -153,9 +203,15 @@ class SyncManager:
         Windows file locking (antivirus, search indexer).
 
         Returns:
-            True when the file was written, False when the write failed (the
-            failure is logged; ``self.sync_state`` in memory is unchanged).
+            True when the file was written, False when the write failed or was
+            refused because the existing file could not be read
+            (``sync_state_problem`` is ``"unreadable"``: writing would replace
+            every stored cursor). Both are logged; ``self.sync_state`` in memory
+            is unchanged.
         """
+        if self.sync_state_problem == "unreadable":
+            logger.warning("Sync state not saved", file=_short_path(self.state_file), reason="unreadable_at_load")
+            return False
         return self._atomic_write_json(self.state_file, self.sync_state)
 
     @staticmethod
@@ -208,7 +264,9 @@ class SyncManager:
     def _move_corrupt_aside(path: Path) -> Path:
         """Rename ``path`` to ``<name>.corrupt-<UTC timestamp>`` and return the new path.
 
-        Caller must hold the file's lock. Raises ``OSError`` if the rename fails.
+        Caller must hold the file's lock (``sync_state.json`` has none: it is read and
+        written synchronously, see :meth:`_atomic_write_json`). Raises ``OSError`` if
+        the rename fails.
         """
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         aside = path.with_name(f"{path.name}.corrupt-{stamp}")
@@ -216,11 +274,26 @@ class SyncManager:
         return aside
 
     @staticmethod
+    def _prune_corrupt_copies(path: Path) -> None:
+        """Keep at most ``_MAX_CORRUPT_COPIES`` copies made by :meth:`_move_corrupt_aside`.
+
+        The oldest copy always stays (it holds what the first rebuild could not get
+        back), then the newest ones. A copy that cannot be deleted is logged and left.
+        """
+        copies = sorted(path.parent.glob(f"{path.name}.corrupt-*"))
+        for copy in copies[1 : -(_MAX_CORRUPT_COPIES - 1)]:
+            try:
+                copy.unlink()
+                logger.info("Old unreadable copy deleted", file=copy.name)
+            except OSError as e:
+                logger.warning("Old unreadable copy not deleted", file=copy.name, error_type=type(e).__name__)
+
+    @staticmethod
     def _locked_update(
         path: Path,
         mutate: Callable[[Optional[Any]], tuple[Optional[Any], T]],
         *,
-        on_corrupt: Literal["raise", "discard", "quarantine"] = "raise",
+        on_corrupt: Literal["raise", "discard", "quarantine", "keep_on_write"] = "raise",
     ) -> tuple[bool, T]:
         """Read-modify-write a JSON file under its process-wide lock.
 
@@ -238,7 +311,14 @@ class SyncManager:
         ``mutate`` and logs nothing (for callers that report the corrupt file
         themselves); ``"quarantine"`` renames it to
         ``<name>.corrupt-<UTC timestamp>`` (kept for inspection), logs a warning
-        with the file name and error type, and passes ``None`` to ``mutate``.
+        with the file name and error type, and passes ``None`` to ``mutate``;
+        ``"keep_on_write"`` passes ``None`` too, but renames the file the same way
+        only once ``mutate`` returned data to write, so it stays in place when
+        nothing replaces it. This mode also keeps a file that is valid JSON but not
+        an object (passed to ``mutate`` as parsed), puts the file back when the
+        write fails, limits the number of copies (:meth:`_prune_corrupt_copies`)
+        and logs the renamed file at info level only (for callers that report the
+        corrupt file themselves).
 
         Returns:
             ``(write_ok, result)``. ``write_ok`` is False only when a write was
@@ -269,7 +349,30 @@ class SyncManager:
             data, result = mutate(current)
             if data is None:
                 return True, result
+            if on_corrupt == "keep_on_write" and not isinstance(current, dict) and path.exists():
+                return SyncManager._replace_keeping_corrupt(path, data), result
             return SyncManager._atomic_write_json(path, data), result
+
+    @staticmethod
+    def _replace_keeping_corrupt(path: Path, data: Any) -> bool:
+        """Write ``data`` to ``path`` after renaming the unreadable file there aside.
+
+        Caller must hold the file's lock. Returns whether the write succeeded; if
+        not, the unreadable file is put back. Raises ``OSError``, with nothing
+        changed, when it cannot be renamed aside.
+        """
+        aside = SyncManager._move_corrupt_aside(path)
+        if SyncManager._atomic_write_json(path, data):
+            logger.info("Unreadable JSON file kept aside by the rebuild", file=path.name, kept_as=aside.name)
+            SyncManager._prune_corrupt_copies(path)
+            return True
+        try:
+            aside.replace(path)
+        except OSError as e:
+            logger.warning(
+                "Unreadable JSON file not put back", file=path.name, kept_as=aside.name, error_type=type(e).__name__
+            )
+        return False
 
     @staticmethod
     def update_message_fields_sync(messages_file: Path, message_id: int, fields: dict[str, Any]) -> bool:
@@ -1754,7 +1857,7 @@ class SyncManager:
                 return export_data, (merged, new_msgs, initial)
 
             wrote, (merged, new_msgs, initial_sync) = await asyncio.to_thread(
-                self._locked_update, existing_file, mutate, on_corrupt="discard"
+                self._locked_update, existing_file, mutate, on_corrupt="keep_on_write"
             )
             if not wrote:
                 # The messages never hit disk — do NOT advance the cursor, or the next
