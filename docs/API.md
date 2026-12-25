@@ -52,11 +52,13 @@ example in different threads).
 `get_messages`, `get_profile`, `get_news`, `get_tags`, `get_fc_contents`, `get_organizations`,
 `get_products`, `get_member`, `get_account`, `get_letters`, `get_past_messages`,
 `get_subscription_streak`, `mark_group_read`) raises `RateLimitedError` (a subclass of `ApiError`)
-on HTTP 429 instead of returning its failure value (`None`, `[]` or `False`). They also raise
-`ApiError` on a server error (5xx) or a network error / timeout, and `SessionExpiredError` /
-`RefreshFailedError` on auth failures. The failure value is returned only when the request failed
-without raising: a 4xx other than 429, a 401 the token refresh could not fix, or an unexpected
-error while handling the response.
+on HTTP 429 and `ApiError` on every other failure: a refused request (403, any 4xx other than 404,
+a 401 that stays after a successful token refresh), a server error (5xx), a network error, a timeout,
+or an answer that cannot be read. `status_code` holds the HTTP status (200 for a success answer whose
+body is `null`), or `None` for a network error, a timeout or a body that cannot be parsed. `SessionExpiredError` / `RefreshFailedError` mean the sign-in is lost. The empty value
+(`None`, `[]` or `False`) is returned only for HTTP 404 ("nothing there"), with two exceptions:
+`get_groups` raises then too, and `get_member` also returns `None` for a refused lookup.
+`post_json`, `delete_json`, `add_favorite` and `remove_favorite` follow the same rules.
 
 #### `__init__(group: Union[Group, str] = Group.HINATAZAKA46, access_token: str = None, refresh_token: str = None, cookies: dict = None, app_id: str = None, user_agent: str = None, auth_dir: Union[str, Path] = None, use_token_storage: bool = False, platform: str = "web", timeline_min_interval: float = 0.0)`
 - **group**: Target group, enum or string (default `Group.HINATAZAKA46`).
@@ -117,12 +119,13 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 #### `get_groups(session: aiohttp.ClientSession, include_inactive: bool = False) -> List[dict]`
 - **session**: Active aiohttp session.
 - **include_inactive**: If True, returns `expired` and `suspended` subscriptions too.
-- **Returns**: List of group objects (`[]` when the request failed without raising).
-- **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
+- **Returns**: List of group objects. `[]` always means that the account has no matching group.
+- **Raises**: `ApiError` on every failure, including a 404 and an answer that is not a list;
+  `RateLimitedError` on HTTP 429; see "Errors of the GET methods".
 
 #### `get_members(session, group_id: int) -> List[dict]`
 - **group_id**: Target group ID.
-- **Returns**: List of member objects (`[]` when the request failed without raising).
+- **Returns**: List of member objects (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_messages(session, group_id: int, since_id: int = None, since_ts: str = None, max_id: int = None, progress_callback = None, clear_unread: bool = False, page_delay: float = 0.5) -> List[dict]`
@@ -153,9 +156,10 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   the timeline when the room's first message (an `order=asc` probe) has the
   smallest id among the collected messages; merely being collected is not
   enough.
-- **Raises**: `ApiError` if pagination stops in a way that could hide unfetched
-  messages: a failed page fetch or an empty page carrying a continuation after
-  earlier pages were collected; on a full fetch, a failed first page or an empty
+- **Raises**: `ApiError` if a page request fails (with or without a cursor; see "Errors of the
+  GET methods"), or if pagination stops in a way that could hide unfetched
+  messages: a page answered with 404 or an empty page carrying a continuation after
+  earlier pages were collected; on a full fetch, a first page answered with 404 or an empty
   first page carrying a continuation (with a cursor, both return `[]`); or, on a
   full fetch or while the cursor is still unreached, a full page with a repeated
   continuation (always), a full page with a missing continuation (unless the
@@ -170,6 +174,9 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 - **filepath**: Local destination path.
 - **timestamp**: (Optional) Timestamp metadata.
 - **Returns**: `True` if success/exists.
+- **Reason**: `take_unavailable_reason(filepath) -> Optional[str]` tells, once, why the last download to
+  `filepath` can never succeed: `http_404`, `http_410` or the `reason` of a refusal (below). `None`
+  after a success and after a failure that may pass (403, 5xx, a network error, a truncated body).
 - **Refusals** (return `False`, log `Download refused` with a `reason`, no
   request sent): a URL that `pysaka.net_policy.media_url_refusal` rejects
   (`malformed`, `control_chars`, `non_ascii_host`, `encoded_host`, `scheme`,
@@ -182,104 +189,103 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   returns `False` at once, without retries, and leaves no `.part` file.
 
 #### `get_profile(session) -> Optional[dict]`
-- **Returns**: Dict containing profile info (nickname, etc.), or `None` when the request failed
-  without raising.
+- **Returns**: Dict containing profile info (nickname, etc.), or `None` on HTTP 404.
 - **Raises**: `RateLimitedError` on HTTP 429 (not `None`); see "Errors of the GET methods".
 
 #### `get_news(session, count: int = 20) -> List[dict]`
 - **count**: Number of items to fetch (default 20).
-- **Returns**: List of news/announcement items (`[]` when the request failed without raising).
+- **Returns**: List of news/announcement items (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_tags(session) -> List[dict]`
-- **Returns**: List of tags (`[]` when the request failed without raising).
+- **Returns**: List of tags (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_fc_contents(session, organization_id: int = 1) -> List[dict]`
 - **organization_id**: Organization ID (default 1).
-- **Returns**: List of Fan Club content items (`[]` when the request failed without raising).
+- **Returns**: List of Fan Club content items (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_organizations(session) -> List[dict]`
-- **Returns**: List of organizations (`[]` when the request failed without raising).
+- **Returns**: List of organizations (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_products(session, product_type: str = None) -> List[dict]`
 - **product_type**: Optional filter (e.g. `'subscription'`, `'fc_subscription'`).
-- **Returns**: List of products (`[]` when the request failed without raising).
+- **Returns**: List of products (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_member(session, member_id: int) -> Optional[dict]`
 - **member_id**: The member's id.
 - **Returns**: The member dict (`id`, `name`, `thumbnail`, `phone_image`, ...) from
-  `GET /members/{id}`, or `None` when the request failed without raising (e.g. a 4xx other than
-  429) or the body is not a JSON object. Works for members who are no
+  `GET /members/{id}`, or `None` when the server refused to show this member (a 4xx other than
+  401 and 429) or the body is not a JSON object. Works for members who are no
   longer in any room's member list.
-- **Raises**: `ApiError` on a server (5xx) or network error; `RateLimitedError`
+- **Raises**: `ApiError` on a server (5xx) or network error or a lasting 401; `RateLimitedError`
   on HTTP 429; `SessionExpiredError` / `RefreshFailedError` on auth failures
   (propagated from `fetch_json`).
 
 #### `get_account(session) -> Optional[dict]`
-- **Returns**: Account info dict, or `None` when the request failed without raising.
+- **Returns**: Account info dict, or `None` on HTTP 404.
 - **Raises**: `RateLimitedError` on HTTP 429 (not `None`); see "Errors of the GET methods".
 
 #### `get_letters(session, group_id: int, updated_from: str = None, count: int = 200) -> List[dict]`
 - **group_id**: Target group ID.
 - **updated_from**: ISO timestamp to fetch letters updated after.
 - **count**: Number of letters to fetch (default 200).
-- **Returns**: List of letter objects (`[]` when the request failed without raising).
+- **Returns**: List of letter objects (`[]` also on HTTP 404).
 - **Raises**: `RateLimitedError` on HTTP 429 (not an empty list); see "Errors of the GET methods".
 
 #### `get_past_messages(session, group_id: int, *, strict: bool = False) -> List[dict]  # Optional[List[dict]] when strict=True`
 Messages from the ~1–1.5 days before the account's first subscription to the room (still returned
-after the subscription lapses or is renewed). With `strict=True`, returns None when the request failed
-or the response has no `messages` list.
+after the subscription lapses or is renewed). With `strict=True`, returns None on HTTP 404 or when
+the response has no `messages` list.
 - **group_id**: Target group ID.
-- **strict**: If True, a failed request, or a response whose `messages` is missing or not a list,
+- **strict**: If True, a 404, or a response whose `messages` is missing or not a list,
   returns `None` instead of `[]`, so it can be told apart from a room with no earlier messages. Type
   checkers see `list[dict]` for `strict=False` and `Optional[list[dict]]` for `strict=True`.
-- **Returns**: List of historical message objects; `None` only when `strict=True` and the request
-  failed without raising or returned no `messages` list.
+- **Returns**: List of historical message objects; `None` only when `strict=True` and the server
+  answered 404 or returned no `messages` list.
 - **Raises**: `RateLimitedError` on HTTP 429 (not `[]` or `None`); see "Errors of the GET methods".
 
 #### `get_subscription_streak(session, group_id: int) -> Optional[dict]`
 - **group_id**: Target group ID.
-- **Returns**: Dict with streak information, or `None` when the request failed without raising.
+- **Returns**: Dict with streak information, or `None` on HTTP 404.
 - **Raises**: `RateLimitedError` on HTTP 429 (not `None`); see "Errors of the GET methods".
 
 #### `post_json(session, endpoint: str, data: dict = None) -> Optional[dict]`
 - **endpoint**: API endpoint path (e.g. `"/messages/123/favorite"`).
 - **data**: Request body as dict (can be `None` for empty body).
-- **Returns**: JSON response as dict or `None` if failed.
-- **Raises**: `ApiError` on a server (5xx) or network error; after a 401, also what
-  `refresh_access_token` raises. A timeout of the POST itself raises `asyncio.TimeoutError`.
+- **Returns**: The JSON body of a 200 or 201, `{}` for a 204, or `None` on HTTP 404.
+- **Raises**: as `fetch_json` for every other failure.
 
 #### `delete_json(session, endpoint: str) -> bool`
 - **endpoint**: API endpoint path.
-- **Returns**: `True` if successful (2xx), `False` otherwise.
-- **Raises**: only what `refresh_access_token` raises after a 401, including `ApiError`.
+- **Returns**: `True` if successful (200 or 204), `False` on HTTP 404.
+- **Raises**: as `fetch_json` for every other failure.
 
 #### `add_favorite(session, message_id: int) -> bool`
 - **message_id**: The ID of the message to favorite.
-- **Returns**: `True` if successful, `False` otherwise.
+- **Returns**: `True` if successful, `False` when the server does not know the message (404).
+- **Raises**: as `fetch_json` for every other failure.
 
 #### `remove_favorite(session, message_id: int) -> bool`
 - **message_id**: The ID of the message to unfavorite.
-- **Returns**: `True` if successful, `False` otherwise.
+- **Returns**: `True` if successful, `False` when the server does not know the message (404).
+- **Raises**: as `fetch_json` for every other failure.
 
 #### `mark_group_read(session, group_id: int) -> bool`
 - **group_id**: Target group ID.
 - Explicitly clears the room's unread count on the server (the official app's
   room-open signal). Opt-in; background sync does not call this.
-- **Returns**: `True` if successful, `False` when the request failed without raising.
+- **Returns**: `True` if successful, `False` on HTTP 404.
 - **Raises**: `RateLimitedError` on HTTP 429 (not `False`); see "Errors of the GET methods".
 
 #### `fetch_json(session, endpoint: str, params: dict = None) -> Optional[dict]`
 Low-level authenticated GET returning parsed JSON (used internally by the
-higher-level `get_*` methods). Handles token refresh. Returns `None` for a 4xx other than 429, a
-401 the refresh could not fix, or an unexpected error while handling the response. Raises
-`ApiError` on a server error (5xx) or a network error / timeout, `RateLimitedError` (a subclass of
-`ApiError`) on HTTP 429 instead of returning `None` (`retry_after` is `None` unless the header is a
+higher-level `get_*` methods). Handles token refresh. Returns `None` only on HTTP 404.
+Raises `ApiError` on every other failure (see "Errors of the GET methods"), `RateLimitedError` (a
+subclass of `ApiError`) on HTTP 429 (`retry_after` is `None` unless the header is a
 finite, non-negative number; a timeline request during the cooldown after a timeline 429 raises it
 without being sent), and `SessionExpiredError` / `RefreshFailedError` on auth failures.
 See the `ApiError` example below.
@@ -299,6 +305,10 @@ See the `ApiError` example below.
   (`pysaka.client.REFRESH_UNSETTLED_SECONDS`) that the session ended, the headless browser is tried once
   (when `auth_dir` exists) before `SessionExpiredError` is raised. A successful refresh of the same
   service ends this. Only a keyed hash of the credential is kept, in memory.
+- After an HTTP 429 no refresh is sent for the same service, from any `Client` of the process and by any
+  path, until the `Retry-After` seconds have passed (at most `pysaka.client.REFRESH_429_MAX_COOLDOWN`,
+  15 minutes; `REFRESH_429_COOLDOWN`, 60 seconds, without a usable header). Until then the call raises
+  `RateLimitedError` at once, with the seconds left as `retry_after`.
 
 #### `refresh_if_needed(session, min_seconds_remaining: int = 300) -> bool`
 - **session**: Active aiohttp session.
@@ -536,6 +546,9 @@ Download every media item in `queue` and extract media metadata.
   `path` is not strictly inside the manager's `output_dir`
   (`reason="outside_output_dir"`); each reason gets one `Media items refused`
   warning with its `count`, and `item_callback(False)` is called for the item.
+- An item queued by `sync_member` (it carries `state_key`; pass items on unchanged) whose file does not
+  exist on the server (404, 410) or whose URL is refused is counted in `sync_state.json`; see
+  `given_up_media`.
 - **item_callback**: Optional `(ok: bool)` callback (sync or async), called once
   per item including refused and failed ones; one that raises is logged and
   never stops the queue.
@@ -545,6 +558,19 @@ Download every media item in `queue` and extract media metadata.
   `{message_id: metadata}`, where `metadata` may contain `width`, `height`,
   `media_duration`, and `is_muted`. Feed the per-member slice to
   `update_message_metadata` to persist it.
+
+#### `given_up_media() -> list[dict]`
+Media files `sync_member` no longer asks for, and that are still missing. A missing file normally holds
+the member's cursor back, so that it is asked for again at every sync. After
+`pysaka.config.MEDIA_GIVE_UP_TRIES` (5) failed tries, each at least `MEDIA_GIVE_UP_INTERVAL` (20 hours)
+after the last counted one and answered with 404, 410 or a refused URL, the file is given up (warning
+`Media given up`), and the cursor moves on at the next sync. Other failures never count.
+- The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing
+  and `reconcile_member_media` still tries it. A file given up for its URL is queued again when the
+  message comes back with an acceptable one. A force resync (deleting `sync_state.json`) starts over.
+- **Returns**: One dict per file: `group_id`, `member_id`, `message_id`, `media_type`, `timestamp`,
+  `reason` (see `download_file`), `tries`, `given_up_at` (ISO, UTC). A file that is on disk by now is
+  left out. Looks at the disk: call it off the event loop.
 
 #### `update_message_metadata(messages_file: Path, metadata: dict[int, dict])`
 Write extracted media metadata back into a member's `messages.json` (atomic write, under the same
@@ -633,6 +659,8 @@ Rows whose `id` is not an integer are dropped (not queued, not stored, not check
 held against the cursor via `earliest_failed_ts`) and counted in a `Messages refused` warning with
 `reason="bad_id"`; a media path that would not stay strictly inside the member folder is dropped
 the same way with `reason="outside_member_dir"`. Numeric-string ids are stored as `int`.
+Missing media of the message ids in `given_up` (default empty; `sync_member` passes the files of
+`given_up_media`) is not queued and does not hold the cursor.
 
 ## Network policy helpers
 
@@ -697,7 +725,23 @@ migrated on first read.
 
 #### `delete_session(group: str)`
 - **group**: Group identifier.
-Remove stored credentials for this group.
+Remove stored credentials for this group. Never raises, also when the store refused.
+
+#### `load_session_strict(group: str) -> Optional[dict]`
+- **Returns**: As `load_session`, but `None` only when no session is stored. Changes nothing in the store.
+- **Raises**: `CredentialStoreError` if the store could not be asked or the entry is damaged
+  (`load_session` returns `None` then).
+
+#### `delete_session_strict(group: str) -> bool`
+Remove the stored credentials and read back that they are gone. Residue in the insecure `keyrings.alt`
+file of another environment is removed too, but not checked.
+- **Returns**: `True` when the store accepted a delete and the session is gone when read back. `False`
+  when no session was found, or when it is gone although the store reported the delete as failed. Nothing
+  is stored afterwards in either case.
+- **Raises**: `CredentialStoreError` if the session is still stored or the store could not be asked.
+
+`KeyringStore` has the same two calls as `load_strict(group)` and `delete_strict(group)`. On a
+`CredentialStore` subclass that does not implement them they raise `NotImplementedError`.
 
 ## Logging
 
@@ -769,9 +813,13 @@ All scrapers implement:
 
 ##### `get_members() -> dict[str, str]`
 - **Returns**: Dictionary mapping `member_id` to `member_name` for active members.
+- **Raises**: `BlogListError` if the list could not be read, network errors and timeouts included. Other
+  exceptions pass through as for `get_blogs_metadata`.
 
 ##### `get_members_with_thumbnails() -> list[MemberInfo]`
-- **Returns**: List of `MemberInfo` (id, name, thumbnail_url) for active members.
+- **Returns**: List of `MemberInfo` (id, name, thumbnail_url) for active members. Unlike `get_members`, a
+  page the site refused is only logged, so the list can be empty or partial; network errors and timeouts
+  propagate as `aiohttp.ClientError` / `asyncio.TimeoutError`.
 
 ##### `get_blogs_metadata(member_id: str, since_date: datetime = None, max_pages: int = 3, member_name: str = None) -> AsyncIterator[BlogEntry]`
 Fast metadata-only listing (parses list pages only, **no** detail fetches).
@@ -780,21 +828,44 @@ Fast metadata-only listing (parses list pages only, **no** detail fetches).
 - **max_pages**: Maximum list pages to fetch per member (default 3).
 - **member_name**: (Optional) Filter to this member (some sites list "featured"
   blogs from others).
-- **Yields**: `BlogEntry` objects with metadata only (`content` is empty).
+- **Yields**: `BlogEntry` objects with metadata only (`content` is empty). Handle `published_at=None`: a
+  post without a readable date is kept.
+- **Raises**: `BlogListError` if a list page could not be read, after yielding the entries of the pages
+  before it. Network errors and timeouts are included (`reason="network"`).
+  An exception of your own session wrapper passes through unchanged unless it is an
+  `aiohttp.ClientError` or a timeout, or, in `get_blogs`, a `ValueError` on a post's own page (it counts
+  as an unreadable post); cancellation always does.
+  Ending without an exception means that the end of the list, `since_date`, `max_pages` or the safety
+  cap (logged) was reached.
 
-##### `get_blogs(member_id: str, since_date: datetime = None) -> AsyncIterator[BlogEntry]`
+##### `get_blogs(member_id: str, since_date: datetime = None, *, skipped: list[SkippedPost] = None) -> AsyncIterator[BlogEntry]`
 Full-content listing (**slow** — fetches detail per blog; for indexing use
 `get_blogs_metadata`).
 - **member_id**: The member's unique identifier.
 - **since_date**: (Optional) Stop when reaching blogs before this date.
-- **Yields**: `BlogEntry` objects for each blog post.
+- **skipped**: (Optional) A caller-owned list. One `SkippedPost` is appended for each listed post that is
+  left out. Use a new list per call; calls on one scraper may run at the same time.
+- **Yields**: `BlogEntry` objects for each blog post. A post whose own page was refused, unreadable or gone
+  is logged, added to `skipped` and left out; the listing goes on. Handle `published_at=None` here too.
+  A Nogizaka row without an ID (`code`) never reaches `skipped`: it cannot be named, so both listings only
+  log how many a page had. A page on which no row has one raises `BlogListError` (`"unreadable"`).
+- **Raises**: as `get_blogs_metadata`, also when a post's own page meets a network error or a timeout.
+
+```python
+skipped: list[SkippedPost] = []
+async for entry in scraper.get_blogs(member_id, skipped=skipped):
+    store(entry)
+to_retry = [post.id for post in skipped if post.reason != "gone"]
+```
 
 ##### `get_blog_detail(blog_id: str, member_id: str = None) -> BlogEntry`
 - **blog_id**: The unique identifier of the blog post.
 - **member_id**: (Optional) The member's identifier, used by some scrapers for URL construction.
 - **Returns**: A `BlogEntry` with full content.
 - **Raises**: `BlogGoneError` if the post was permanently removed (404/410);
-  `ValueError` if not found.
+  `BlogDetailError` (a subclass of `ValueError`) if its page could not be read (another HTTP status, or a
+  page without the content element, e.g. a maintenance page, or on Nogizaka without readable text);
+  `ValueError` if not found; network errors and timeouts as `aiohttp.ClientError` / `asyncio.TimeoutError`.
 
 ##### `get_blog_detail_metadata(blog_id: str) -> tuple[str | None, datetime | None, str | None]`
 - Fetch authoritative `(thumbnail_url, published_at, title)` from a blog's detail
@@ -807,11 +878,19 @@ Dataclass representing a blog post.
 - **id**: `str` - Unique blog identifier.
 - **title**: `str` - Blog post title.
 - **content**: `str` - HTML content of the blog.
-- **published_at**: `datetime` - Publication timestamp (JST).
+- **published_at**: `Optional[datetime]` - Publication timestamp (JST); `None` when the site gave no readable date.
 - **url**: `str` - Full URL to the blog post.
 - **images**: `list[str]` - List of image URLs.
 - **member_id**: `str` - Member identifier.
 - **member_name**: `str` - Member display name.
+
+### `SkippedPost`
+Frozen dataclass: a listed post that `get_blogs` left out.
+
+#### Attributes
+- **id**: `str` - Blog identifier.
+- **reason**: `str` - `"refused"` or `"unreadable"` (see `BlogDetailError`; may work later), or `"gone"`
+  (removed for good, HTTP 404/410).
 
 ### `get_scraper(group: Group, session: aiohttp.ClientSession) -> BaseBlogScraper`
 Factory function to get the appropriate scraper for a group.
@@ -846,7 +925,8 @@ Base exception for all pysaka errors.
 Authentication related errors. Subclass of `SakaError`.
 
 ### `ApiError`
-API request errors. Subclass of `SakaError`. Also raised by a token refresh
+API request errors: every failed request except a 404 (see "Errors of the GET methods") and a lost
+sign-in. Subclass of `SakaError`. Also raised by a token refresh
 that met a network error, a timeout or a 5xx: a passing failure to retry, usually not a lost sign-in.
 
 - **status_code**: `Optional[int]` - HTTP status code that caused the error.
@@ -865,12 +945,13 @@ Subclass of `ApiError`, raised when the API answers HTTP 429 Too Many Requests.
 Raised by `fetch_json` and by every `Client` method built on it (see "Errors of the GET methods"
 under `Client`), instead of returning `None`, `[]` or `False`. It is also raised, without a
 request being sent, for a timeline request made while the client's timeline cooldown after an
-earlier 429 is running (see "Timeline pacing"); `retry_after` is then the remaining cooldown.
+earlier 429 is running (see "Timeline pacing"), and for a token refresh during the cooldown after a
+429 on a refresh (see `refresh_access_token`); `retry_after` is then the remaining cooldown.
 
 - **status_code**: `429`.
 - **retry_after**: `Optional[float]` - seconds from the `Retry-After` header, or
   `None` when the header is absent, not a number, not finite (`nan`, `inf`) or negative.
-  For a request refused during the timeline cooldown it is always set: the remaining seconds.
+  For a request refused during one of these cooldowns it is always set: the remaining seconds.
 
 ```python
 import asyncio
@@ -883,6 +964,33 @@ except RateLimitedError as e:
     # Back off; retry_after is None when the server sent no usable header
     await asyncio.sleep(e.retry_after or 60)
 ```
+
+### `BlogListError`
+Subclass of `ApiError`, raised when a blog list or member list could not be read to its end. Entries
+already yielded are valid, but the list is not complete: do not record it as such.
+
+- **reason**: `"refused"` (an HTTP status other than 200), `"unreadable"` (an answer whose content could
+  not be read) or `"network"` (a network error or a timeout; the original error is `__cause__`).
+- **status_code**: `Optional[int]` - the HTTP status; `None` for `"network"`.
+
+```python
+from pysaka.blog import BlogListError
+
+complete = False
+try:
+    async for entry in scraper.get_blogs_metadata(member_id, max_pages=1000):
+        store(entry)
+    complete = True
+except BlogListError as e:
+    print(f"List stopped early ({e.reason}, status {e.status_code}); try again later")
+```
+
+### `BlogDetailError`
+Subclass of `ValueError`, raised by `get_blog_detail` when the post's page answered but could not be read.
+It may work later. Import it from `pysaka.blog`.
+
+- **reason**: `"refused"` (an HTTP status other than 200, 404 and 410) or `"unreadable"`.
+- **status_code**: `int` - the HTTP status.
 
 ### `BlogGoneError`
 Raised when a blog post has been permanently removed (HTTP 404/410).
@@ -942,6 +1050,14 @@ except NoSecureKeyringError:
     # No secure keyring (e.g. server/container). Opt in explicitly if acceptable:
     tm = get_token_manager(allow_plaintext_fallback=True)
 ```
+
+### `CredentialStoreError`
+Subclass of `SakaError` (import it from `pysaka.credentials`), raised by the strict credential calls. It
+holds no credential data and not the store's own error text.
+
+- **reason**: `"unavailable"` (the store could not be asked), `"unreadable"` (the entry is damaged) or
+  `"not_deleted"` (the entry is still there).
+- **error_type**: `Optional[str]` - type name of the underlying error.
 
 ## Enums
 
