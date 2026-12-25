@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SyncManager.sync_state_problem`: `None` after a normal load, `"unreadable"`
+  when `sync_state.json` could not be read (locked, or on a drive that is not
+  ready) and `"corrupt"` when it was damaged and has been set aside.
+- `pysaka.client.REFRESH_UNSETTLED_SECONDS` (30 minutes): how long a token
+  refresh that got no answer is remembered.
+
+### Changed
+- **Breaking:** `Client.refresh_access_token` and `Client.refresh_if_needed`
+  now raise `ApiError` (`RateLimitedError` for HTTP 429) when the refresh meets
+  a network error, a timeout, a 5xx or an unreadable 200. Before, they started
+  a hidden browser and then raised `RefreshFailedError` ("please log in again")
+  although the session was still good. Migration: callers that catch only
+  `AuthError` (or its two subclasses) around a refresh must also catch
+  `ApiError`, keep the session, and try again later.
+- When a refresh got no answer (an `ApiError` other than a 429 or a connection
+  that was never made, or a cancellation while the request was out) and a later
+  refresh with the same credential, from any `Client` in the process, is told
+  within `REFRESH_UNSETTLED_SECONDS` that the session ended, the headless
+  browser is tried once (if `auth_dir` exists) before `SessionExpiredError` is
+  raised. The lost answer may have carried a new session cookie.
+
+### Fixed
+- `SyncManager` no longer replaces a `sync_state.json` it could not read with
+  an empty one. A file that is locked, or on a drive that is not ready, is
+  retried and then left alone (saves are refused); a damaged one is renamed to
+  `sync_state.json.corrupt-<UTC timestamp>`.
+- `SyncManager.sync_member` renames an unreadable `messages.json` to
+  `messages.json.corrupt-<UTC timestamp>` before it writes the rebuilt archive
+  (at most five copies are kept). Before, the damaged file was overwritten.
+- The automatic Chromium download in `BrowserAuth.refresh_token_headless` no
+  longer blocks the event loop, and a failed download is reported as failed.
+
+### Security
+- `BrowserAuth` and the token refresh no longer log file paths, full URLs, or
+  the error text of Playwright or the credential store, only the error type
+  and a reason. The body of a 400 answer to a token refresh is no longer
+  logged, only its status and length.
+
 ## [0.4.10] - 2026-12-16
 
 ### Fixed

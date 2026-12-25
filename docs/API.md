@@ -26,14 +26,17 @@ interaction). Reuses the browser session stored in `auth_dir`.
 - **auth_dir**: Path to the persistent browser context directory (must already
   exist with a logged-in session).
 - **auto_install**: If `True`, download Playwright's bundled Chromium when it is
-  missing. Ignored when a system `channel` is in effect.
+  missing. Ignored when a system `channel` is in effect. The download is stopped
+  after 15 minutes and not resumed; on a slow line, run
+  `playwright install chromium` yourself first (with `PLAYWRIGHT_BROWSERS_PATH=0`,
+  unless you set that variable to another value for your program).
 - **channel**: System browser channel to drive (e.g. `'chrome'`, `'msedge'`);
   may also be supplied via the `PYSAKA_BROWSER_CHANNEL` environment variable.
   When set, the refresh reuses the user's installed browser and never downloads
   Chromium at runtime (that download pops a console window in a packaged GUI
   app). Tries the requested channel, then Edge, then fails closed.
 - **Returns**: A `LoginCredentials` dict (with `refresh_token` set to `None`), or
-  `None` if the refresh failed/timed out.
+  `None` if the refresh failed/timed out, including when the Chromium download failed.
 
 ## Client
 
@@ -248,10 +251,13 @@ or the response has no `messages` list.
 - **endpoint**: API endpoint path (e.g. `"/messages/123/favorite"`).
 - **data**: Request body as dict (can be `None` for empty body).
 - **Returns**: JSON response as dict or `None` if failed.
+- **Raises**: `ApiError` on a server (5xx) or network error; after a 401, also what
+  `refresh_access_token` raises. A timeout of the POST itself raises `asyncio.TimeoutError`.
 
 #### `delete_json(session, endpoint: str) -> bool`
 - **endpoint**: API endpoint path.
 - **Returns**: `True` if successful (2xx), `False` otherwise.
+- **Raises**: only what `refresh_access_token` raises after a 401, including `ApiError`.
 
 #### `add_favorite(session, message_id: int) -> bool`
 - **message_id**: The ID of the message to favorite.
@@ -280,15 +286,25 @@ See the `ApiError` example below.
 
 #### `refresh_access_token(session) -> bool`
 - **session**: Active aiohttp session.
-- **Returns**: `True` if refresh succeeded, `False` if no credentials configured.
+- **Returns**: `True` if the token was refreshed (also when a concurrent call just did it).
 - **Raises**:
   - `SessionExpiredError` if session is invalid server-side (e.g., logged in elsewhere).
-  - `RefreshFailedError` if all refresh attempts failed unexpectedly.
+  - `RefreshFailedError` if no refresh credentials are configured or all refresh attempts failed.
+  - `ApiError` (`RateLimitedError` for HTTP 429) if the refresh request met a network error, a
+    timeout, a 5xx or a 200 whose body is not JSON. The session is usually fine: keep the credentials
+    and retry later. No browser is started and no other refresh path is tried.
+- The answer lost with such an `ApiError`, or with a refresh cancelled while under way, may have carried a
+  new session cookie (not so for a 429 or a connection that was never made). So when a refresh with
+  the same credential, from any `Client` of the process, is told within 30 minutes
+  (`pysaka.client.REFRESH_UNSETTLED_SECONDS`) that the session ended, the headless browser is tried once
+  (when `auth_dir` exists) before `SessionExpiredError` is raised. A successful refresh of the same
+  service ends this. Only a keyed hash of the credential is kept, in memory.
 
 #### `refresh_if_needed(session, min_seconds_remaining: int = 300) -> bool`
 - **session**: Active aiohttp session.
 - **min_seconds_remaining**: Threshold in seconds. Refresh if token expires within this time. Default: 300 (5 minutes).
 - **Returns**: `True` if refresh happened, `False` if skipped (token still valid).
+- **Raises**: as `refresh_access_token`.
 
 #### `get_token_expiry_seconds() -> Optional[int]`
 - **Returns**: Seconds remaining until token expiry (can be negative if expired), or `None` if no token is set.
@@ -374,6 +390,10 @@ Sync one member's messages, queue their media, and archive the member's profile 
 - On a corrupt or count-short `messages.json`, `sync_member` re-fetches the
   member's true full history from the API (bypassing `prefetched_messages`) and
   merges add-only, so recovery never truncates the archive.
+  A file that is not valid JSON, or not a JSON object, is renamed to
+  `messages.json.corrupt-<UTC timestamp>` when the rebuilt one is written. It stays in place when there
+  is nothing to write and is put back when the write fails. At most five copies are kept: the oldest
+  and the four newest. The same limit applies to `sync_state.json`.
 - Messages without a `member_id` belong to member 0, the room author (`pysaka.roster`). Member 0
   has no profile images, so none are archived for it, and `backfill_past_messages` and
   `sync_letters` return 0 for it.
@@ -555,8 +575,19 @@ then re-check disk truth and persist any new dimension metadata.
 - **Returns**: `{"repaired": int, "failed": int, "still_missing": int}`.
 
 #### `save_sync_state() -> bool`
-Write `sync_state.json` atomically. Returns `True` on success, `False` when the write failed (the
+Write `sync_state.json` atomically. Returns `True` on success, `False` when the write failed or was
+refused because `sync_state_problem` is `"unreadable"` (the
 failure is logged; the in-memory state is unchanged).
+
+#### `sync_state_problem: Optional[Literal["unreadable", "corrupt"]]`
+What happened to an existing `sync_state.json` at the last load (on construction, or
+`load_sync_state()`); `None` when it was read or does not exist. Check it after creating a
+`SyncManager`: in both other cases the state is empty, so every room would be read again in full.
+- `"unreadable"`: reading failed (e.g. a file lock or a drive that is not ready; tried three times), or
+  the file is not a JSON object and could not be renamed. The file is left alone and nothing is saved
+  until `load_sync_state()` succeeds.
+- `"corrupt"`: not a JSON object. It was renamed to `sync_state.json.corrupt-<UTC timestamp>` and a
+  new state is started.
 
 ### One-time history scan
 
@@ -815,7 +846,8 @@ Base exception for all pysaka errors.
 Authentication related errors. Subclass of `SakaError`.
 
 ### `ApiError`
-API request errors. Subclass of `SakaError`.
+API request errors. Subclass of `SakaError`. Also raised by a token refresh
+that met a network error, a timeout or a 5xx: a passing failure to retry, usually not a lost sign-in.
 
 - **status_code**: `Optional[int]` - HTTP status code that caused the error.
 
@@ -879,6 +911,9 @@ except SessionExpiredError:
 
 ### `RefreshFailedError`
 Raised when all token refresh attempts fail unexpectedly. This indicates a potential bug or unexpected server behavior.
+Not raised when the refresh request itself could not be answered (network error, timeout, 429, 5xx or an unreadable 200):
+that is an `ApiError`. A failed headless browser refresh still raises it, also when it failed because the
+PC is offline (a client with only an `auth_dir`, or one whose other credentials were refused).
 
 ```python
 from pysaka import Client, RefreshFailedError

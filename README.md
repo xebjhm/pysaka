@@ -193,10 +193,10 @@ Each scraper provides:
 
 - `SakaError`: Base exception for all pysaka errors.
 - `AuthError`: Authentication related errors.
-- `ApiError`: API request errors (includes `status_code` attribute).
+- `ApiError`: API request errors (includes `status_code` attribute). Also raised when a token refresh met a network error, a timeout or a 5xx: retry later, the sign-in is usually not lost.
 - `RateLimitedError`: HTTP 429 from the API; a subclass of `ApiError` with `retry_after` (seconds, or `None`).
 - `SessionExpiredError`: Session invalidated server-side (e.g., logged in from another device).
-- `RefreshFailedError`: All token refresh attempts failed unexpectedly.
+- `RefreshFailedError`: The token refresh was refused or failed on every available path; log in again.
 - `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410).
 
 ## Contributing
