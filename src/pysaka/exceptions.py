@@ -35,8 +35,8 @@ class RateLimitedError(ApiError):
     Attributes:
         retry_after: Seconds from the ``Retry-After`` header; None when the
             header is absent, not a number, not finite or negative. For a
-            timeline request refused during the 429 cooldown (never sent) it is
-            the remaining cooldown in seconds.
+            timeline request or a token refresh held back by the cooldown after
+            an earlier 429 (never sent) it is the remaining cooldown in seconds.
     """
 
     def __init__(self, message: str, retry_after: Optional[float] = None):

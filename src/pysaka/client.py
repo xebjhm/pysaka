@@ -50,6 +50,39 @@ _UNSETTLED_LOCK = threading.Lock()
 _FINGERPRINT_KEY = os.urandom(32)
 
 
+# Seconds no token refresh is sent for a service after ``/update_token`` answered HTTP 429
+# without a usable ``Retry-After``, and the upper bound for one taken from that header.
+REFRESH_429_COOLDOWN = 60.0
+REFRESH_429_MAX_COOLDOWN = 900.0
+# service -> ``time.monotonic()`` deadline. Process-wide for the same reason as above.
+_REFRESH_BLOCKS: dict[str, float] = {}
+_REFRESH_BLOCKS_LOCK = threading.Lock()
+
+
+def _block_refresh(service: str, retry_after: Optional[float]) -> None:
+    """Start (or extend, never shorten) the refresh cooldown of ``service`` after a 429.
+
+    ``retry_after`` is None or finite and >= 0 (see :func:`_rate_limited`); 0 blocks nothing.
+    """
+    cooldown = min(REFRESH_429_COOLDOWN if retry_after is None else retry_after, REFRESH_429_MAX_COOLDOWN)
+    if cooldown <= 0:
+        return
+    with _REFRESH_BLOCKS_LOCK:
+        _REFRESH_BLOCKS[service] = max(_REFRESH_BLOCKS.get(service, 0.0), time.monotonic() + cooldown)
+    logger.warning("Token refreshes blocked", service=service, cooldown=cooldown)
+
+
+def _raise_if_refresh_blocked(service: str) -> None:
+    """Raise ``RateLimitedError`` (with the seconds left) while the cooldown of ``service`` runs."""
+    with _REFRESH_BLOCKS_LOCK:
+        remaining = _REFRESH_BLOCKS.get(service, 0.0) - time.monotonic()
+        if remaining <= 0:
+            _REFRESH_BLOCKS.pop(service, None)
+            return
+    logger.info("Token refresh not sent: rate limited", service=service, retry_after=round(remaining, 3))
+    raise RateLimitedError("Token refreshes blocked after HTTP 429", remaining)
+
+
 def _refresh_key(service: str, credential: Any) -> tuple[str, str]:
     """Key of ``credential`` (a refresh token or a cookie dict) in ``_UNSETTLED_REFRESHES``."""
     raw = json.dumps(credential, sort_keys=True, default=str).encode("utf-8")
@@ -299,6 +332,9 @@ class Client:
         self._timeline_short_circuited = 0
         self.timeline_min_interval = timeline_min_interval
 
+        # Destination -> why its last download can never succeed (take_unavailable_reason).
+        self._unavailable_media: dict[Path, str] = {}
+
         # Platform profile: "web" (default) mimics the browser client;
         # "android" mimics the Flutter/Dart app (different UA, host, headers).
         if platform not in ("web", "android"):
@@ -530,13 +566,15 @@ class Client:
             params: Query parameters.
 
         Returns:
-            JSON response as dict, or None for any other failure: a client error
-            (4xx other than 429), a 401 that the token refresh could not fix, or an
-            unexpected error while handling the response.
+            The JSON body of a 200, or None when the server answered 404 (nothing there).
 
         Raises:
-            ApiError: On a server error (5xx) or a network error / timeout, also when
-                it hits the token refresh a 401 triggered.
+            ApiError: On every other failure, with ``status_code`` when there was an
+                answer: a refused request (403, any 4xx other than 404, a 401 that
+                stays after a successful token refresh), a server error (5xx) or any
+                other status, and a success answer whose body is ``null`` (status 200);
+                and without one: a network error, a timeout or a body that cannot be
+                parsed. Also when one of these hits the token refresh a 401 triggered.
             RateLimitedError: On HTTP 429 (also during or after a token refresh), and for a
                 timeline request made during the cooldown that follows such a 429
                 (not sent; ``retry_after`` is the remaining cooldown in seconds).
@@ -544,68 +582,77 @@ class Client:
             RefreshFailedError: If a 401 triggers a token refresh and it is refused
                 by every refresh plan (surfaced so callers can prompt re-login).
         """
-        url = f"{self.api_base}{endpoint}"
         logger.debug("API GET request", endpoint=endpoint, params=params)
+        return await self._request(session, "get", endpoint, params=params)
+
+    async def _request(
+        self,
+        session: aiohttp.ClientSession,
+        method: Literal["get", "post", "delete"],
+        endpoint: str,
+        *,
+        success: tuple[int, ...] = (200,),
+        read_body: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Send one API request, refreshing the token and retrying once after a 401.
+
+        The one place that maps answers to errors for :meth:`fetch_json`,
+        :meth:`post_json` and :meth:`delete_json` (see ``fetch_json`` for what is
+        raised). Returns the JSON body for a status in ``success`` (True with
+        ``read_body=False``) and None for a 404.
+        """
+        url = f"{self.api_base}{endpoint}"
         try:
-            self._raise_if_timeline_blocked(endpoint)
-            await self._pace_timeline(endpoint)
-            self._raise_if_timeline_blocked(endpoint)  # a 429 may have arrived while waiting
-            async with session.get(url, headers=self.headers, params=params) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    logger.debug("API GET success", endpoint=endpoint, status=200)
-                    return data
-                elif resp.status == 401:
-                    logger.warning("API returned 401 Unauthorized", endpoint=endpoint, will_retry=True)
+            for retried in (False, True):
+                self._raise_if_timeline_blocked(endpoint)
+                await self._pace_timeline(endpoint)
+                self._raise_if_timeline_blocked(endpoint)  # a 429 may have arrived while waiting
+                async with getattr(session, method)(url, headers=self.headers, **kwargs) as resp:
+                    status = resp.status
+                    if status in success:
+                        # 204 has no body; None would read as a 404.
+                        data = True if not read_body else {} if status == 204 else await resp.json()
+                        if data is None:
+                            logger.warning("API answer empty", method=method, endpoint=endpoint, status=status)
+                            raise ApiError("The answer has no content", status)
+                        logger.debug("API request success", method=method, endpoint=endpoint, status=status)
+                        return data
+                    if status == 429:
+                        raise self._block_timeline(endpoint, _rate_limited(endpoint, resp))
+                if status == 404:
+                    logger.warning("API returned 404", method=method, endpoint=endpoint)
+                    return None
+                if status >= 500:
+                    logger.error("API server error", method=method, endpoint=endpoint, status=status)
+                    raise ApiError(f"Server error {status}", status)
+                if status == 401 and not retried:
+                    logger.warning("API returned 401 Unauthorized", method=method, endpoint=endpoint, will_retry=True)
                     if await self.refresh_access_token(session):
-                        # Retry the request with new token
-                        await self._pace_timeline(endpoint)
-                        self._raise_if_timeline_blocked(endpoint)
-                        async with session.get(url, headers=self.headers, params=params) as resp_retry:
-                            if resp_retry.status == 200:
-                                return await resp_retry.json()
-                            elif resp_retry.status == 401:
-                                logger.warning(f"Unauthorized at {endpoint} even after refresh.")
-                                return None
-                            elif resp_retry.status == 429:
-                                raise self._block_timeline(endpoint, _rate_limited(endpoint, resp_retry))
-                            elif resp_retry.status >= 500:
-                                raise ApiError(f"Server error {resp_retry.status}", resp_retry.status)
-                    return None
-                elif resp.status == 429:
-                    raise self._block_timeline(endpoint, _rate_limited(endpoint, resp))
-                elif resp.status >= 500:
-                    logger.error(f"Server error {resp.status} at {endpoint}")
-                    raise ApiError(f"Server error {resp.status}", resp.status)
-                else:
-                    logger.warning(f"Unexpected status {resp.status} at {endpoint}")
-                    return None
+                        continue  # once more, with the new token
+                # Not an auth error, also for a 401: a lost sign-in is raised by the
+                # refresh, so this only says that the request was refused.
+                logger.warning("API request refused", method=method, endpoint=endpoint, status=status, retried=retried)
+                raise ApiError(f"Request refused: status {status}", status)
         except ApiError:
             raise
         except (SessionExpiredError, RefreshFailedError) as e:
-            # Propagate auth failures so callers can prompt re-login. Without
-            # RefreshFailedError here it would fall into the broad handler below
-            # and be swallowed into None — the app would render empty results
-            # instead of surfacing that the session died (parity with delete_json).
-            logger.debug(f"Auth error during request to {endpoint}: {e}")
+            # Propagate auth failures so callers can prompt re-login.
+            logger.debug("Auth error during API request", endpoint=endpoint, error_type=type(e).__name__)
             raise
         except aiohttp.ClientError as e:
             # Only the type: aiohttp's text can embed the full (possibly signed) URL.
-            logger.error("Network error fetching", url=_redact_url(url), error_type=type(e).__name__)
+            logger.error("Network error fetching", method=method, url=_redact_url(url), error_type=type(e).__name__)
             raise ApiError(f"Network error: {type(e).__name__}") from e
         except asyncio.TimeoutError as e:
             # PY-CORE-02: aiohttp's TOTAL request timeout raises asyncio.TimeoutError,
-            # which is NOT an aiohttp.ClientError subclass. Without this branch a hung
-            # request would fall into the broad handler below and be swallowed into
-            # None — indistinguishable from "no data" — letting callers treat a
-            # transient timeout as an empty result. Surface it as an ApiError so the
-            # docstring contract (network problems raise) actually holds.
-            logger.error("Timeout fetching", url=_redact_url(url), error_type=type(e).__name__)
+            # which is NOT an aiohttp.ClientError subclass, and its text is empty.
+            logger.error("Timeout fetching", method=method, url=_redact_url(url), error_type=type(e).__name__)
             raise ApiError(f"Timeout: {type(e).__name__}") from e
         except Exception as e:
             # Only the type: the response body being handled may be quoted in the text.
-            logger.error("Unexpected error fetching", endpoint=endpoint, error_type=type(e).__name__)
-            return None
+            logger.error("Unexpected error fetching", method=method, endpoint=endpoint, error_type=type(e).__name__)
+            raise ApiError(f"Unexpected error: {type(e).__name__}") from e
 
     def _get_refresh_lock(self) -> asyncio.Lock:
         """Return the single-flight refresh lock, creating it lazily.
@@ -647,6 +694,12 @@ class Client:
         before ``SessionExpiredError`` is raised. A successful refresh of the
         service ends this.
 
+        After a 429 no refresh is sent for this service, by any client of this
+        process and by no plan, until the ``Retry-After`` seconds have passed (at
+        most ``REFRESH_429_MAX_COOLDOWN``; ``REFRESH_429_COOLDOWN`` when the header
+        is absent or unusable). Until then this method raises ``RateLimitedError``
+        at once, with the seconds left as ``retry_after``.
+
         Returns:
             True if a refresh was performed (or another caller already refreshed
             the token while this call waited on the lock); False otherwise.
@@ -655,7 +708,8 @@ class Client:
             ApiError: The refresh could not be asked for now (network error,
                 timeout, 5xx or an unreadable 200). Usually not a lost sign-in:
                 retry later.
-            RateLimitedError: The same for HTTP 429 (a subclass of ``ApiError``).
+            RateLimitedError: The same for HTTP 429 (a subclass of ``ApiError``), and
+                during the cooldown that follows one.
             SessionExpiredError: The server says the session was invalidated.
             RefreshFailedError: No refresh credentials are available, or every
                 available plan failed otherwise.
@@ -684,6 +738,7 @@ class Client:
                         remaining_seconds=remaining,
                     )
                     return True
+            _raise_if_refresh_blocked(self.group.value)
             sent: list[tuple[str, str]] = []
             try:
                 refreshed = await self._perform_refresh(session, sent)
@@ -693,6 +748,8 @@ class Client:
                     _mark_refresh_unsettled(sent[-1])
                 raise
             except ApiError as e:
+                if isinstance(e, RateLimitedError):
+                    _block_refresh(self.group.value, e.retry_after)
                 # A 429 or a connection never made cannot have replaced the cookie.
                 processed = not isinstance(e, RateLimitedError) and not isinstance(
                     e.__cause__, aiohttp.ClientConnectorError
@@ -1016,14 +1073,16 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On any other failure, including a refused request, a 404 and
+                an answer that is not a list, so ``[]`` always means "no groups".
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         org_id = self.config.get("organization_id")
         params = {"organization_id": org_id} if org_id is not None else None
         groups = await self.fetch_json(session, "/groups", params)
-        if not groups:
-            return []
+        if not isinstance(groups, list):
+            logger.warning("Group list unavailable", found_type=type(groups).__name__)
+            raise ApiError("The service returned no group list")
 
         filtered = []
         for g in groups:
@@ -1055,12 +1114,13 @@ class Client:
             group_id: The ID of the group/artist.
 
         Returns:
-            List of member objects.
+            List of member objects; ``[]`` also when the server answers 404 (e.g. a
+            closed group).
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         result = await self.fetch_json(session, f"/groups/{group_id}/members")
@@ -1069,7 +1129,7 @@ class Client:
     async def _timeline_first_id(self, session: aiohttp.ClientSession, group_id: int) -> Optional[int]:
         """Id of the room's very first message (``order=asc``, one item) as an
         ``int`` (numeric strings converted like ``get_messages`` rows), or None if
-        the probe failed or its row has no integer id. Used to tell the true start
+        the probe found nothing or its row has no integer id. Used to tell the true start
         of a timeline apart from a dropped continuation on a full page."""
         data = await self.fetch_json(
             session,
@@ -1126,10 +1186,11 @@ class Client:
             (progress callback, cursor stop) is read from its last kept row.
 
         Raises:
-            ApiError: If pagination stops in a way that could hide unfetched
-                messages — a failed page fetch or an empty page carrying a
+            ApiError: If a page request fails (see ``fetch_json``), whatever the
+                cursor. Also if pagination stops in a way that could hide unfetched
+                messages — a page answered with 404 or an empty page carrying a
                 continuation after earlier pages were collected; on a full fetch
-                (neither ``since_ts`` nor ``since_id``), a failed first page or an
+                (neither ``since_ts`` nor ``since_id``), a first page answered with 404 or an
                 empty first page carrying a continuation (with a cursor, both
                 return ``[]``); or, on a full fetch or while the cursor is still
                 unreached: a full page with a repeated continuation (always), a
@@ -1177,10 +1238,10 @@ class Client:
                     if page == 0 and not first_page_retried and await self.refresh_access_token(session):
                         first_page_retried = True
                         continue
-                    # fetch_json returns None only on a genuine error (auth/unexpected
-                    # status). If we have already collected earlier (newer) pages and
-                    # have NOT reached the cursor/end, returning that partial newest-only
-                    # set would let the caller advance its timestamp cursor PAST the
+                    # fetch_json returns None only for a 404 (other failures raise).
+                    # If we have already collected earlier (newer) pages and have NOT
+                    # reached the cursor/end, returning that partial newest-only set
+                    # would let the caller advance its timestamp cursor PAST the
                     # un-fetched older-but-still-new messages — silent data loss. Fail
                     # closed so the sync is retried and the cursor is left untouched.
                     if all_messages:
@@ -1423,7 +1484,10 @@ class Client:
 
         Returns:
             True if a non-empty file exists at ``filepath`` afterward, else False.
+            When the last answer said the file does not exist (404, 410) or the
+            URL was refused, :meth:`take_unavailable_reason` tells which.
         """
+        self._unavailable_media.pop(filepath, None)
         if not url:
             return True
         # A zero-byte stub from a past truncated write is NOT complete.
@@ -1433,6 +1497,7 @@ class Client:
         refusal = media_url_refusal(url)
         if refusal is not None:
             logger.warning("Download refused", reason=refusal)
+            self._unavailable_media[filepath] = refusal
             return False
         url = secure_media_url(url)
 
@@ -1450,6 +1515,7 @@ class Client:
                     logger.warning("Download refused", reason=result)
                     with contextlib.suppress(OSError):
                         tmp.unlink(missing_ok=True)
+                    self._unavailable_media[filepath] = result
                     return False
                 status, data, declared, encoding = result
                 if status != 200:
@@ -1477,7 +1543,18 @@ class Client:
         # error_type only ever holds an exception type; other failures are a reason.
         detail = {"error_type": last_err} if last_err_is_type else {"reason": last_err}
         logger.error("Download ultimately failed", url=safe_url, **detail)
+        if last_err in ("status 404", "status 410"):
+            self._unavailable_media[filepath] = last_err.replace("status ", "http_")
         return False
+
+    def take_unavailable_reason(self, filepath: Path) -> Optional[str]:
+        """Why the last :meth:`download_file` to ``filepath`` can never succeed, else None.
+
+        ``http_404`` or ``http_410``, or the ``reason`` code of ``Download refused``.
+        None after a success and after a failure that may pass (network error, 5xx,
+        403, a truncated body). The answer is forgotten once taken.
+        """
+        return self._unavailable_media.pop(filepath, None)
 
     async def download_message_media(
         self, session: aiohttp.ClientSession, message: dict[str, Any], output_dir: Path
@@ -1540,13 +1617,12 @@ class Client:
 
         Returns:
             Dict containing profile info (nickname, etc.), or None when the
-            request failed without raising (e.g. a 4xx other than 429; see
-            ``fetch_json``).
+            server answered 404 (see ``fetch_json``).
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning None.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         return await self.fetch_json(session, "/profile")
@@ -1565,7 +1641,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         params = {"platform": self.platform, "count": count}
@@ -1587,7 +1663,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         data = await self.fetch_json(session, "/tags")
@@ -1609,7 +1685,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         data = await self.fetch_json(session, "/fc-contents", {"organization_id": organization_id})
@@ -1630,7 +1706,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         data = await self.fetch_json(session, "/organizations")
@@ -1654,7 +1730,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         params = {}
@@ -1681,40 +1757,15 @@ class Client:
             data: Request body as dict (can be None for empty body).
 
         Returns:
-            JSON response as dict or None if failed.
+            The JSON body of a 200 or 201, ``{}`` for a 204 (done, no body), or None
+            when the server answered 404.
 
         Raises:
-            ApiError: On a server error (5xx) or a network error, or when the token
-                refresh that a 401 triggered could not be asked for now (see
-                :meth:`refresh_access_token`).
-            SessionExpiredError, RefreshFailedError: auth failures of that refresh.
-            asyncio.TimeoutError: The POST itself timed out.
+            ApiError, RateLimitedError, SessionExpiredError, RefreshFailedError: every
+                other failure, exactly as in :meth:`fetch_json`.
         """
-        url = f"{self.api_base}{endpoint}"
         logger.debug("API POST request", endpoint=endpoint, data_keys=list(data.keys()) if data else None)
-        try:
-            async with session.post(url, headers=self.headers, json=data) as resp:
-                if resp.status == 200:
-                    result = await resp.json()
-                    logger.debug("API POST success", endpoint=endpoint, status=200)
-                    return result
-                elif resp.status == 401:
-                    logger.warning("API POST returned 401 Unauthorized", endpoint=endpoint, will_retry=True)
-                    if await self.refresh_access_token(session):
-                        async with session.post(url, headers=self.headers, json=data) as resp_retry:
-                            if resp_retry.status == 200:
-                                return await resp_retry.json()
-                    return None
-                elif resp.status >= 500:
-                    raise ApiError(f"Server error {resp.status}", resp.status)
-                else:
-                    logger.warning(f"Unexpected status {resp.status} at POST {endpoint}")
-                    return None
-        except ApiError:
-            raise
-        except aiohttp.ClientError as e:
-            logger.error("Network error posting", url=_redact_url(url), error_type=type(e).__name__)
-            raise ApiError(f"Network error: {type(e).__name__}") from e
+        return await self._request(session, "post", endpoint, success=(200, 201, 204), json=data)
 
     async def delete_json(self, session: aiohttp.ClientSession, endpoint: str) -> bool:
         """
@@ -1725,31 +1776,15 @@ class Client:
             endpoint: API endpoint path.
 
         Returns:
-            True if successful (2xx), False otherwise.
+            True on success (200 or 204), False when the server answered 404.
 
         Raises:
-            ApiError: If the token refresh that a 401 triggered could not be asked
-                for now (see :meth:`refresh_access_token`).
-            SessionExpiredError, RefreshFailedError: auth failures of that refresh.
+            ApiError, RateLimitedError, SessionExpiredError, RefreshFailedError: every
+                other failure, exactly as in :meth:`fetch_json`.
         """
-        url = f"{self.api_base}{endpoint}"
-        try:
-            async with session.delete(url, headers=self.headers) as resp:
-                if resp.status in (200, 204):
-                    return True
-                elif resp.status == 401:
-                    if await self.refresh_access_token(session):
-                        async with session.delete(url, headers=self.headers) as resp_retry:
-                            return resp_retry.status in (200, 204)
-                    return False
-                else:
-                    logger.warning(f"DELETE {endpoint} returned {resp.status}")
-                    return False
-        except (SessionExpiredError, RefreshFailedError, ApiError):
-            raise  # ApiError only comes from the token refresh here
-        except Exception as e:
-            logger.error("Error deleting", url=_redact_url(url), error_type=type(e).__name__)
-            return False
+        logger.debug("API DELETE request", endpoint=endpoint)
+        done = await self._request(session, "delete", endpoint, success=(200, 204), read_body=False)
+        return done is not None
 
     async def get_letters(
         self, session: aiohttp.ClientSession, group_id: int, updated_from: Optional[str] = None, count: int = 200
@@ -1769,7 +1804,7 @@ class Client:
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]``.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         params: dict[str, Any] = {"count": count}
@@ -1810,19 +1845,19 @@ class Client:
         Args:
             session: Active aiohttp ClientSession.
             group_id: The ID of the group/member.
-            strict: If True, return None when the request failed or the response
+            strict: If True, return None when the server answered 404 or the response
                 has no ``messages`` list (missing or not a list), so callers can
                 tell a failure apart from a room with no earlier messages.
 
         Returns:
             List of historical message objects (possibly empty); None only when
-            ``strict`` is True and the request failed or returned no
+            ``strict`` is True and the server answered 404 or returned no
             ``messages`` list.
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning ``[]`` (or None with ``strict``).
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         data = await self.fetch_json(session, f"/groups/{group_id}/past_messages")
@@ -1847,13 +1882,13 @@ class Client:
             group_id: The ID of the group/member room to mark read.
 
         Returns:
-            True if the request succeeded; False when it failed without raising
-            (e.g. a 4xx other than 429; see ``fetch_json``).
+            True if the request succeeded; False when the server answered 404
+            (see ``fetch_json``).
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning False.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         params: dict[str, Any] = {"count": 1, "order": "desc", "clear_unread": "true"}
@@ -1869,13 +1904,13 @@ class Client:
             group_id: The ID of the group/member.
 
         Returns:
-            Dict with streak information, or None when the request failed
-            without raising (e.g. a 4xx other than 429; see ``fetch_json``).
+            Dict with streak information, or None when the server
+            answered 404 (see ``fetch_json``).
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning None.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         return await self.fetch_json(session, f"/groups/{group_id}/consecutive-subscription-day")
@@ -1893,16 +1928,22 @@ class Client:
 
         Returns:
             The member dict (``id``, ``name``, ``thumbnail``, ``phone_image``, ...),
-            or None when the request failed without raising (e.g. a 4xx other
-            than 429; see ``fetch_json``) or the body is not a JSON object.
+            or None when the server refused to show this member (a 4xx other than
+            401 and 429) or the body is not a JSON object.
 
         Raises:
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a server error (5xx), a network error or a lasting 401.
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``).
             SessionExpiredError: If the session is invalidated during the request.
             RefreshFailedError: If a 401 triggers a token refresh and it fails.
         """
-        data = await self.fetch_json(session, f"/members/{member_id}")
+        try:
+            data = await self.fetch_json(session, f"/members/{member_id}")
+        except ApiError as e:
+            # One profile that is not shown must not end the room it is looked up for.
+            if e.status_code is None or not 400 <= e.status_code < 500 or e.status_code in (401, 429):
+                raise
+            return None  # logged by _request
         if data is not None and not isinstance(data, dict):
             logger.warning(
                 "Member lookup returned a non-object body", member_id=member_id, found_type=type(data).__name__
@@ -1917,13 +1958,13 @@ class Client:
             session: Active aiohttp ClientSession.
 
         Returns:
-            Account info dict, or None when the request failed without raising
-            (e.g. a 4xx other than 429; see ``fetch_json``).
+            Account info dict, or None when the server
+            answered 404 (see ``fetch_json``).
 
         Raises:
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``), instead of
                 returning None.
-            ApiError: On a server error (5xx) or a network error.
+            ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
         return await self.fetch_json(session, "/account")
@@ -1937,7 +1978,11 @@ class Client:
             message_id: The ID of the message to favorite.
 
         Returns:
-            True if successful, False otherwise.
+            True if successful, False when the server does not know the message (404).
+
+        Raises:
+            ApiError, RateLimitedError, SessionExpiredError, RefreshFailedError: every
+                other failure (see :meth:`fetch_json`).
         """
         result = await self.post_json(session, f"/messages/{message_id}/favorite", data=None)
         # API returns {} on success
@@ -1952,6 +1997,10 @@ class Client:
             message_id: The ID of the message to unfavorite.
 
         Returns:
-            True if successful, False otherwise.
+            True if successful, False when the server does not know the message (404).
+
+        Raises:
+            ApiError, RateLimitedError, SessionExpiredError, RefreshFailedError: every
+                other failure (see :meth:`fetch_json`).
         """
         return await self.delete_json(session, f"/messages/{message_id}/favorite")

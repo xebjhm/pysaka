@@ -326,6 +326,7 @@ async def test_refusal_of_another_kind_uses_up_the_lost_answer(tmp_path, headles
 async def test_request_the_service_did_not_process_is_not_a_lost_answer(tmp_path, headless, answer):
     with pytest.raises(ApiError):
         await _renewal_client(tmp_path).refresh_access_token(_session(answer))
+    pysaka.client._REFRESH_BLOCKS.clear()  # as if the cooldown after the 429 had passed
     await _refused_as_ended(_renewal_client(tmp_path))
 
     headless.assert_not_awaited()

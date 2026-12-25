@@ -21,7 +21,7 @@ import aiohttp
 import pytest
 
 from pysaka.client import Client, Group
-from pysaka.exceptions import RefreshFailedError, SessionExpiredError
+from pysaka.exceptions import ApiError, RefreshFailedError, SessionExpiredError
 from pysaka.manager import SyncManager
 from pysaka.utils import parse_jwt_expiry, sanitize_name
 
@@ -87,8 +87,6 @@ class TestGetMessagesRetryGuard:
         After the retry also returns None, the loop must exit (not loop forever).
         A full fetch (no cursor) then raises instead of returning [], which would
         read as an empty room."""
-        from pysaka.exceptions import ApiError
-
         # fetch_json always returns None (simulating persistent failure)
         with patch.object(client, "fetch_json", new_callable=AsyncMock, return_value=None) as mock_fetch:
             # refresh_access_token succeeds (returns True), so the retry fires
@@ -123,8 +121,6 @@ class TestGetMessagesRetryGuard:
         pages already collected, get_messages fails closed (raises) rather than
         returning the partial newest-only set (which would advance the cursor past
         the un-fetched messages)."""
-        from pysaka.exceptions import ApiError
-
         call_count = 0
 
         async def fake_fetch(session, endpoint, params=None):
@@ -482,12 +478,12 @@ class TestDeleteJsonErrorPropagation:
         result = await client.delete_json(mock_session, "/messages/123/favorite")
         assert result is True
 
-    async def test_delete_generic_exception_returns_false(self, client, mock_session):
-        """Non-auth exceptions (network errors etc.) return False."""
+    async def test_delete_network_error_raises_api_error(self, client, mock_session):
+        """A network error is an error, not "not deleted"."""
         mock_session.delete.return_value.__aenter__.side_effect = aiohttp.ClientError("Network down")
 
-        result = await client.delete_json(mock_session, "/test")
-        assert result is False
+        with pytest.raises(ApiError):
+            await client.delete_json(mock_session, "/test")
 
 
 # ---------------------------------------------------------------------------

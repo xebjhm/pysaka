@@ -16,6 +16,12 @@ def mock_session():
     return session
 
 
+@pytest.fixture(autouse=True)
+def no_refresh_cooldown_from_other_tests(monkeypatch):
+    """The refresh cooldown after a 429 is process-wide; each test starts without one."""
+    monkeypatch.setattr("pysaka.client._REFRESH_BLOCKS", {}, raising=False)
+
+
 @pytest.fixture
 def client():
     return Client(group=Group.HINATAZAKA46, access_token="test_token")
