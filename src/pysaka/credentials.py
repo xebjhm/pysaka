@@ -51,6 +51,26 @@ class NoSecureKeyringError(SakaError):
     pass
 
 
+class CredentialStoreError(SakaError):
+    """
+    Raised by the strict calls when the credential store did not do what was asked,
+    so the caller must not conclude that a credential is absent or gone.
+
+    Carries no credential data and no text of the store's own error, only its type.
+
+    Attributes:
+        reason: ``"unavailable"`` (the store could not be asked), ``"unreadable"`` (there
+            is an entry, but its content is damaged) or ``"not_deleted"`` (the entry is
+            still there after the delete).
+        error_type: Type name of the underlying error, or None.
+    """
+
+    def __init__(self, reason: str, error_type: Optional[str] = None):
+        super().__init__(f"Credential store: {reason}" + (f" ({error_type})" if error_type else ""))
+        self.reason = reason
+        self.error_type = error_type
+
+
 def _plaintext_fallback_env_enabled() -> bool:
     """Return True if the plaintext fallback env var opts in to the fallback."""
     return os.getenv(PLAINTEXT_FALLBACK_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
@@ -123,6 +143,27 @@ class CredentialStore(ABC):
     @abstractmethod
     def delete(self, group: str) -> None:
         pass
+
+    def load_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """Like ``load``, but None only when there is no entry.
+
+        Raises:
+            CredentialStoreError: If the store or the entry could not be read.
+        """
+        raise NotImplementedError
+
+    def delete_strict(self, group: str) -> bool:
+        """Like ``delete``, but the entry is known to be gone afterwards.
+
+        Returns:
+            True when the store accepted a delete and the entry is gone when read back.
+            False when no entry was found, or when it is gone although the store reported
+            the delete as failed. Nothing is stored afterwards in either case.
+
+        Raises:
+            CredentialStoreError: If the entry is still there or the store could not be asked.
+        """
+        raise NotImplementedError
 
 
 class KeyringStore(CredentialStore):
@@ -259,6 +300,41 @@ class KeyringStore(CredentialStore):
             logger.warning("saka.cred.load_failed", group=group, error=str(e))
         return None
 
+    def load_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """See :meth:`CredentialStore.load_strict`. Reads the old shared-service
+        entry too, but leaves its migration to :meth:`load`."""
+        for service, username in self._entries(group):
+            data = self._read_entry(service, username, group)
+            if data is not None:
+                break
+        else:
+            return None
+        error_type: Optional[str] = None
+        try:
+            content = json.loads(_decompress_data(data))
+            if isinstance(content, dict):
+                return content
+        except Exception as e:
+            error_type = type(e).__name__
+        # Raised outside the handler: a JSON error holds the whole entry, tokens included.
+        logger.warning("saka.cred.strict_load_failed", group=group, reason="unreadable", error_type=error_type)
+        raise CredentialStoreError("unreadable", error_type)
+
+    @staticmethod
+    def _entries(group: str) -> tuple[tuple[str, str], tuple[str, str]]:
+        """Where a credential can be: its own service, then the old shared one."""
+        return (_service_for(group), _ENTRY_USERNAME), (SERVICE_NAME, group)
+
+    def _read_entry(self, service: str, username: str, group: str) -> Optional[str]:
+        """One raw entry, None when absent; raises CredentialStoreError when the store fails."""
+        try:
+            data: Optional[str] = self._keyring.get_password(service, username)
+            return data
+        except Exception as e:
+            error_type = type(e).__name__
+        logger.warning("saka.cred.strict_read_failed", group=group, reason="unavailable", error_type=error_type)
+        raise CredentialStoreError("unavailable", error_type)
+
     def _migrate_legacy(self, group: str) -> Optional[str]:
         """Read a credential written under the old shared-service layout
         (service=SERVICE_NAME, username=group) and move it to its own service."""
@@ -296,6 +372,43 @@ class KeyringStore(CredentialStore):
             except Exception as e:
                 logger.debug("Keyring delete failed (may not exist)", service=service, group=group, error=str(e))
 
+        self._delete_plaintext_residue(group)
+
+    def delete_strict(self, group: str) -> bool:
+        """See :meth:`CredentialStore.delete_strict`. Covers the old shared-service
+        entry; residue in ``keyrings.alt`` is removed as in :meth:`delete`, unchecked."""
+        deleted = False
+        failure: Optional[CredentialStoreError] = None
+        for service, username in self._entries(group):
+            try:
+                if self._read_entry(service, username, group) is None:
+                    continue
+            except CredentialStoreError:
+                pass  # unknown: still try to delete; the read below decides
+            error_type: Optional[str] = None
+            try:
+                self._keyring.delete_password(service, username)
+            except Exception as e:
+                error_type = type(e).__name__
+            try:
+                # Backends raise the same error for "absent" and "refused": only reading back tells.
+                if self._read_entry(service, username, group) is None:
+                    deleted = deleted or error_type is None
+                    continue
+                failure = CredentialStoreError("not_deleted", error_type)
+            except CredentialStoreError as e:
+                failure = e
+        self._delete_plaintext_residue(group)
+        if failure is not None:
+            logger.warning(
+                "saka.cred.strict_delete_failed", group=group, reason=failure.reason, error_type=failure.error_type
+            )
+            raise failure
+        logger.debug("Credential known to be gone", group=group, deleted=deleted)
+        return deleted
+
+    @staticmethod
+    def _delete_plaintext_residue(group: str) -> None:
         # Explicitly clean up keyrings.alt (Plaintext) residue for both layouts.
         # This handles cases where a user switched between Headless/GUI environments.
         try:
@@ -360,6 +473,29 @@ class TokenManager:
     def delete_session(self, group: str) -> None:
         self.store.delete(group)
         logger.info("Session deleted", group=group)
+
+    def load_session_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """Like :meth:`load_session`, but None only when no session is stored.
+
+        Raises:
+            CredentialStoreError: If the store or the stored session could not be read.
+        """
+        return self.store.load_strict(group)
+
+    def delete_session_strict(self, group: str) -> bool:
+        """Like :meth:`delete_session`, but the session is known to be gone afterwards.
+
+        Returns:
+            True when the store accepted a delete and the session is gone when read back.
+            False when no session was found, or when it is gone although the store reported
+            the delete as failed. Nothing is stored afterwards in either case.
+
+        Raises:
+            CredentialStoreError: If the session is still stored or the store could not be asked.
+        """
+        deleted = self.store.delete_strict(group)
+        logger.info("Session deleted", group=group, existed=deleted)
+        return deleted
 
 
 # Singleton instance
