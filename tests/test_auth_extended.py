@@ -177,11 +177,15 @@ class TestBrowserAuthRefreshHeadless:
 
     @pytest.mark.asyncio
     async def test_refresh_headless_browser_not_installed(self, tmp_path):
-        """Test handling when playwright browser is not installed."""
+        """Test handling when playwright browser is not installed and the auto-install fails."""
         auth_dir = tmp_path / "auth"
         auth_dir.mkdir()
 
-        with patch("pysaka.auth.async_playwright") as mock_pw:
+        with (
+            patch("pysaka.auth.async_playwright") as mock_pw,
+            # Without this the real `playwright install chromium` download runs.
+            patch.object(BrowserAuth, "_install_bundled_chromium", AsyncMock(return_value=False)) as mock_install,
+        ):
             mock_ctx = AsyncMock()
             mock_pw.return_value = mock_ctx
 
@@ -194,6 +198,7 @@ class TestBrowserAuthRefreshHeadless:
             # Browser error should result in None
             result = await BrowserAuth.refresh_token_headless(Group.NOGIZAKA46, auth_dir)
             assert result is None
+            mock_install.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_refresh_headless_success(self, tmp_path):
@@ -270,7 +275,7 @@ class TestBrowserAuthRefreshHeadless:
 
         with (
             patch("pysaka.auth.async_playwright") as mock_pw,
-            patch("playwright.__main__.main") as mock_install,
+            patch.object(BrowserAuth, "_install_bundled_chromium", AsyncMock(return_value=False)) as mock_install,
         ):
             mock_ctx = AsyncMock()
             mock_pw.return_value = mock_ctx
@@ -297,7 +302,7 @@ class TestBrowserAuthRefreshHeadless:
 
         with (
             patch("pysaka.auth.async_playwright") as mock_pw,
-            patch("playwright.__main__.main") as mock_install,
+            patch.object(BrowserAuth, "_install_bundled_chromium", AsyncMock(return_value=False)) as mock_install,
         ):
             mock_ctx = AsyncMock()
             mock_pw.return_value = mock_ctx
@@ -389,8 +394,9 @@ class TestPlaywrightBrowsersPathPin:
         # Pretend the caller had pinned an explicit location.
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/custom/path")
 
-        with patch("playwright.__main__.main"):
+        with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=OSError)) as mock_start:
             await BrowserAuth._install_bundled_chromium()
 
+        mock_start.assert_awaited_once()
         # Unchanged by the install routine.
         assert os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == "/custom/path"

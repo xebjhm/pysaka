@@ -14,7 +14,12 @@ class AuthError(SakaError):
 
 
 class ApiError(SakaError):
-    """API request related errors."""
+    """API request related errors.
+
+    Also raised by a token refresh that could not reach the service or got a 5xx
+    (429: ``RateLimitedError``). That is a passing failure to retry later, usually
+    not a lost sign-in.
+    """
 
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
@@ -58,7 +63,8 @@ class RefreshFailedError(AuthError):
     Raised when all token refresh attempts have failed unexpectedly.
 
     This indicates a potential bug or unexpected server behavior,
-    as opposed to SessionExpiredError which is an expected scenario.
+    as opposed to SessionExpiredError which is an expected scenario. A refresh request
+    that met a network error, a timeout, 429 or 5xx raises ApiError instead.
 
     User message: "Authentication failed unexpectedly. Please log in again to continue using the service."
     Optional: Include "Report issue" action since this is unexpected.

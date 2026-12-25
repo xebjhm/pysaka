@@ -1,8 +1,12 @@
 import asyncio
 import contextlib
+import hashlib
+import hmac
+import json
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Mapping
 from enum import Enum
@@ -15,7 +19,7 @@ import aiohttp
 import structlog
 
 from .credentials import get_token_manager
-from .exceptions import ApiError, RateLimitedError, RefreshFailedError, SessionExpiredError
+from .exceptions import ApiError, AuthError, RateLimitedError, RefreshFailedError, SessionExpiredError
 from .net_policy import as_int_id, media_url_refusal, secure_media_url
 from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is_present
 
@@ -30,6 +34,50 @@ TIMELINE_429_COOLDOWN = 150.0
 # Upper bound in seconds for a cooldown taken from ``Retry-After``, so an absurd header
 # cannot block the timeline for hours.
 TIMELINE_429_MAX_COOLDOWN = 900.0
+
+# Seconds an unanswered refresh is remembered for its credential. Its answer may have been
+# lost after the server replaced the session cookie, so a "session ended" answer to the
+# same credential in that time is checked once with the headless browser. Three times the
+# 10 minutes a caller may wait before it retries (the desktop app does), so that a late
+# retry still finds it; remembering too long costs at most one extra browser start.
+REFRESH_UNSETTLED_SECONDS = 1800.0
+# (service, credential fingerprint) -> ``time.monotonic()`` deadline. Process-wide, because
+# callers may build a new ``Client`` for every refresh. Guarded by the lock: clients may
+# live in different threads. The credential itself is never kept, only an HMAC of it under
+# a random key that exists only in this process.
+_UNSETTLED_REFRESHES: dict[tuple[str, str], float] = {}
+_UNSETTLED_LOCK = threading.Lock()
+_FINGERPRINT_KEY = os.urandom(32)
+
+
+def _refresh_key(service: str, credential: Any) -> tuple[str, str]:
+    """Key of ``credential`` (a refresh token or a cookie dict) in ``_UNSETTLED_REFRESHES``."""
+    raw = json.dumps(credential, sort_keys=True, default=str).encode("utf-8")
+    return service, hmac.new(_FINGERPRINT_KEY, raw, hashlib.sha256).hexdigest()
+
+
+def _mark_refresh_unsettled(key: tuple[str, str]) -> None:
+    """Remember for ``REFRESH_UNSETTLED_SECONDS`` that a refresh with this credential got no answer."""
+    now = time.monotonic()
+    with _UNSETTLED_LOCK:
+        for old in [k for k, deadline in _UNSETTLED_REFRESHES.items() if now >= deadline]:
+            del _UNSETTLED_REFRESHES[old]
+        _UNSETTLED_REFRESHES[key] = now + REFRESH_UNSETTLED_SECONDS
+
+
+def _take_unsettled_refresh(keys: list[tuple[str, str]]) -> bool:
+    """Remove the marks of ``keys``; True when one had not expired (so only one caller gets True)."""
+    now = time.monotonic()
+    with _UNSETTLED_LOCK:
+        deadlines = [_UNSETTLED_REFRESHES.pop(key, None) for key in keys]
+    return any(deadline is not None and now < deadline for deadline in deadlines)
+
+
+def _clear_unsettled_refreshes(service: str) -> None:
+    """Forget every mark of ``service`` (a refresh succeeded)."""
+    with _UNSETTLED_LOCK:
+        for key in [k for k in _UNSETTLED_REFRESHES if k[0] == service]:
+            del _UNSETTLED_REFRESHES[key]
 
 
 def _redact_url(url: str) -> str:
@@ -80,6 +128,26 @@ def _rate_limited(endpoint: str, resp: Any) -> RateLimitedError:
         ignored = {"retry_after_ignored": "not_finite_or_negative"}
     logger.warning("API rate limited", endpoint=endpoint, retry_after=retry_after, **ignored)
     return RateLimitedError(f"Rate limited at {endpoint}", retry_after)
+
+
+def _raise_if_refresh_unavailable(resp: Any, plan: str) -> None:
+    """Raise when ``/update_token`` answered 429 or 5xx, which says nothing about the session.
+
+    ``plan`` names the credential used (``refresh_token`` or ``cookies``) for the log.
+    Raises ``RateLimitedError`` for 429 and ``ApiError`` for 5xx.
+    """
+    if resp.status == 429:
+        raise _rate_limited("/update_token", resp)
+    if resp.status >= 500:
+        logger.warning("Token refresh unavailable", plan=plan, status=resp.status)
+        raise ApiError(f"Server error {resp.status}", resp.status)
+
+
+def _refresh_unreachable(exc: BaseException, plan: str) -> ApiError:
+    """Log and build the ``ApiError`` for a refresh request that got no usable answer."""
+    logger.warning("Token refresh unavailable", plan=plan, error_type=type(exc).__name__)
+    kind = "Timeout" if isinstance(exc, asyncio.TimeoutError) else "Network error"
+    return ApiError(f"{kind}: {type(exc).__name__}")
 
 
 class Group(Enum):
@@ -200,7 +268,7 @@ class Client:
                         cookies = saved.get("cookies") or cookies
                         logger.info(f"Loaded credentials for {self.group.value} from storage.")
             except Exception as e:
-                logger.warning(f"Failed to initialize token storage: {e}")
+                logger.warning("Failed to initialize token storage", error_type=type(e).__name__)
 
         self.access_token = access_token
         self.refresh_token = refresh_token
@@ -435,7 +503,7 @@ class Client:
             try:
                 self.token_manager.save_session(self.group.value, self.access_token, self.refresh_token, self.cookies)
             except Exception as e:
-                logger.warning(f"Failed to auto-save refreshed token: {e}")
+                logger.warning("Failed to auto-save refreshed token", error_type=type(e).__name__)
 
     def save_session(self) -> None:
         """Manually save current session to storage if configured."""
@@ -467,13 +535,14 @@ class Client:
             unexpected error while handling the response.
 
         Raises:
-            ApiError: On a server error (5xx) or a network error / timeout.
-            RateLimitedError: On HTTP 429 (also after a token refresh), and for a
+            ApiError: On a server error (5xx) or a network error / timeout, also when
+                it hits the token refresh a 401 triggered.
+            RateLimitedError: On HTTP 429 (also during or after a token refresh), and for a
                 timeline request made during the cooldown that follows such a 429
                 (not sent; ``retry_after`` is the remaining cooldown in seconds).
             SessionExpiredError: If the session is invalidated during the request.
-            RefreshFailedError: If a 401 triggers a token refresh and all refresh
-                plans fail (surfaced so callers can prompt re-login).
+            RefreshFailedError: If a 401 triggers a token refresh and it is refused
+                by every refresh plan (surfaced so callers can prompt re-login).
         """
         url = f"{self.api_base}{endpoint}"
         logger.debug("API GET request", endpoint=endpoint, params=params)
@@ -564,9 +633,32 @@ class Client:
         acquiring the lock, re-checks whether another caller already refreshed
         the token and returns early if so.
 
+        A refresh request that is not answered (network error, timeout) or is
+        answered with 429 or 5xx says nothing about the session: the refresh stops
+        there, without trying the remaining plans or starting a browser, and can be
+        retried later. The stored credentials are left as they are.
+
+        The answer may have been lost after the server had already replaced the
+        session cookie; the same holds for a refresh cancelled while under way, but
+        not for a 429 or a connection that was never made.
+        So when a refresh with the same credential, from any client
+        of this process, is told within ``REFRESH_UNSETTLED_SECONDS`` that the
+        session ended, the headless browser is tried once (needs ``auth_dir``)
+        before ``SessionExpiredError`` is raised. A successful refresh of the
+        service ends this.
+
         Returns:
             True if a refresh was performed (or another caller already refreshed
             the token while this call waited on the lock); False otherwise.
+
+        Raises:
+            ApiError: The refresh could not be asked for now (network error,
+                timeout, 5xx or an unreadable 200). Usually not a lost sign-in:
+                retry later.
+            RateLimitedError: The same for HTTP 429 (a subclass of ``ApiError``).
+            SessionExpiredError: The server says the session was invalidated.
+            RefreshFailedError: No refresh credentials are available, or every
+                available plan failed otherwise.
         """
         # Snapshot the token before we contend for the lock. If it changes while
         # we wait, another concurrent caller already refreshed → skip our attempt.
@@ -592,11 +684,33 @@ class Client:
                         remaining_seconds=remaining,
                     )
                     return True
-            return await self._perform_refresh(session)
+            sent: list[tuple[str, str]] = []
+            try:
+                refreshed = await self._perform_refresh(session, sent)
+            except asyncio.CancelledError:
+                logger.info("Token refresh cancelled", request_sent=bool(sent))
+                if sent:
+                    _mark_refresh_unsettled(sent[-1])
+                raise
+            except ApiError as e:
+                # A 429 or a connection never made cannot have replaced the cookie.
+                processed = not isinstance(e, RateLimitedError) and not isinstance(
+                    e.__cause__, aiohttp.ClientConnectorError
+                )
+                if sent and processed:  # the last credential sent is the one without an answer
+                    _mark_refresh_unsettled(sent[-1])
+                raise
+            except AuthError:
+                if self.auth_dir and self.auth_dir.exists():  # else the browser was not tried
+                    _take_unsettled_refresh(sent)
+                raise
+            _clear_unsettled_refreshes(self.group.value)
+            return refreshed
 
-    async def _perform_refresh(self, session: aiohttp.ClientSession) -> bool:
+    async def _perform_refresh(self, session: aiohttp.ClientSession, sent: list[tuple[str, str]]) -> bool:
         """Run the actual token refresh flow. Must be called with the refresh lock held.
 
+        Appends the :func:`_refresh_key` of each credential to ``sent`` before sending it.
         See :meth:`refresh_access_token` for the return/raise contract.
         """
         has_refresh_token = bool(self.refresh_token)
@@ -639,10 +753,12 @@ class Client:
         # web sessions when the /signin response carried a refresh_token (captured at login).
         if self.refresh_token:
             logger.debug("Attempting refresh using refresh_token...")
+            sent.append(_refresh_key(self.group.value, self.refresh_token))
             try:
                 async with session.post(
                     url, headers=refresh_headers, json={"refresh_token": self.refresh_token}
                 ) as resp:
+                    _raise_if_refresh_unavailable(resp, "refresh_token")
                     if resp.status == 200:
                         data = await resp.json()
                         new_at = data.get("access_token")
@@ -650,10 +766,18 @@ class Client:
                             await self.update_token(new_at, data.get("refresh_token"))
                             logger.info("Token refreshed successfully via refresh_token.")
                             return True
-                    elif resp.status in (400, 401):
-                        logger.warning(f"refresh_token failed (Status {resp.status}). Falling back...")
+                    # 400/401, any other status, or a 200 without a token.
+                    logger.warning("refresh_token refresh refused; falling back", status=resp.status)
+            except ApiError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                # ValueError: a 200 whose body is not valid JSON (only a 200 body is read).
+                raise _refresh_unreachable(e, "refresh_token") from e
             except Exception as e:
-                logger.warning(f"Error during refresh_token attempt: {e}")
+                logger.warning("refresh_token refresh failed; falling back", error_type=type(e).__name__)
+
+        # Set when the session was reported ended but the browser still gets one try.
+        session_ended: Optional[SessionExpiredError] = None
 
         # 2. Try cookies (Web Session) if available — WEB platform only (purity)
         if cookies_usable:
@@ -662,6 +786,8 @@ class Client:
                 cookie_count=len(self.cookies),
                 session_cookie_present="session" in self.cookies,
             )
+            sent.append(_refresh_key(self.group.value, self.cookies))
+            cookie_status: Optional[int] = None
             try:
                 # For web sessions, pass cookies with refresh_token:null
                 async with session.post(
@@ -676,6 +802,8 @@ class Client:
                     logger.info(
                         "Cookie refresh response received", status=resp.status, response_cookies=response_cookie_keys
                     )
+                    cookie_status = resp.status
+                    _raise_if_refresh_unavailable(resp, "cookies")
 
                     if resp.status == 200:
                         data = await resp.json()
@@ -710,40 +838,48 @@ class Client:
                                 new_expiry_seconds=new_expiry,
                             )
                             return True
+                        logger.warning("Cookie refresh answer carried no access token", status=resp.status)
                     elif resp.status == 400:
                         # Session invalidated (e.g., user logged in from another browser)
                         body = await resp.json()
-                        logger.warning(
-                            "Cookie refresh returned 400",
-                            response_code=body.get("code"),
-                            response_message=body.get("message"),
-                        )
+                        # Status and size only, never the body (see PY-SEC-03 below).
+                        logger.warning("Cookie refresh returned 400", status=400, body_length=len(str(body)))
                         if body.get("code") == "invalid_parameter":
                             logger.error(
                                 "Session invalidated - user may have logged in elsewhere or session expired on server."
                             )
-                            raise SessionExpiredError(
+                            session_ended = SessionExpiredError(
                                 "Your session has been invalidated. "
                                 "This usually happens when you log in from another browser."
                             )
-                        logger.warning(f"Cookie refresh failed: {body}")
+                            if not (has_auth_dir and _take_unsettled_refresh(sent)):
+                                raise session_ended
+                            # An earlier answer may have been lost after the server
+                            # rotated the cookie sent now, so this refusal may only mean
+                            # "old cookie": let the browser (Plan C) try once.
+                            logger.warning("Session reported ended after an unanswered refresh; trying the browser")
                     elif resp.status == 401:
                         logger.warning("Cookie refresh returned 401 - session cookies may be expired")
                     else:
                         # PY-SEC-03: do NOT log the raw /update_token body — this
                         # endpoint echoes fresh access_token/refresh_token, and a
-                        # non-standard status (e.g. a 403/5xx that still carries a
+                        # non-standard status (e.g. a 403 that still carries a
                         # token) would write credential material to debug.log. Log
-                        # only the status; the 400 branch above already surfaces
-                        # the safe allowlisted fields (code/message).
+                        # only the status.
                         logger.warning(
                             "Cookie refresh failed with unexpected status",
                             status=resp.status,
                         )
-            except SessionExpiredError:
+            except (SessionExpiredError, ApiError):
                 raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                # ValueError: a body that claims to be JSON and is not.
+                if cookie_status != 400 or not isinstance(e, (aiohttp.ContentTypeError, ValueError)):
+                    raise _refresh_unreachable(e, "cookies") from e
+                # A 400 whose body is not JSON is still a refusal: go on to Plan C.
+                logger.warning("Cookie refresh refused without a readable reason", status=cookie_status)
             except Exception as e:
-                logger.error(f"Cookie refresh attempt failed with exception: {e}", exc_info=True)
+                logger.error("Cookie refresh attempt failed", error_type=type(e).__name__)
 
         # 3. Try Headless Browser (Plan C)
         if self.auth_dir and self.auth_dir.exists():
@@ -769,7 +905,11 @@ class Client:
                     logger.info("Headless refresh successful!")
                     return True
             except Exception as e:
-                logger.warning(f"Headless refresh failed: {e}")
+                # Only the type: Playwright's text carries the profile path.
+                logger.warning("Headless refresh failed", error_type=type(e).__name__)
+
+        if session_ended is not None:
+            raise session_ended
 
         # All refresh plans exhausted - this is unexpected and should be reported
         logger.error("All token refresh plans failed - raising RefreshFailedError")
@@ -814,6 +954,9 @@ class Client:
             True if refresh happened, False if skipped (token still valid).
 
         Raises:
+            ApiError: If the refresh could not be asked for now (network error,
+                timeout, 5xx, or 429 as ``RateLimitedError``). Retry later; the
+                sign-in is usually not lost.
             SessionExpiredError: If refresh fails due to invalidated session.
             RefreshFailedError: If the token is expired and no refresh path is
                 available (no refresh_token/cookies/auth_dir), or all refresh
@@ -1539,6 +1682,13 @@ class Client:
 
         Returns:
             JSON response as dict or None if failed.
+
+        Raises:
+            ApiError: On a server error (5xx) or a network error, or when the token
+                refresh that a 401 triggered could not be asked for now (see
+                :meth:`refresh_access_token`).
+            SessionExpiredError, RefreshFailedError: auth failures of that refresh.
+            asyncio.TimeoutError: The POST itself timed out.
         """
         url = f"{self.api_base}{endpoint}"
         logger.debug("API POST request", endpoint=endpoint, data_keys=list(data.keys()) if data else None)
@@ -1576,6 +1726,11 @@ class Client:
 
         Returns:
             True if successful (2xx), False otherwise.
+
+        Raises:
+            ApiError: If the token refresh that a 401 triggered could not be asked
+                for now (see :meth:`refresh_access_token`).
+            SessionExpiredError, RefreshFailedError: auth failures of that refresh.
         """
         url = f"{self.api_base}{endpoint}"
         try:
@@ -1590,8 +1745,8 @@ class Client:
                 else:
                     logger.warning(f"DELETE {endpoint} returned {resp.status}")
                     return False
-        except (SessionExpiredError, RefreshFailedError):
-            raise
+        except (SessionExpiredError, RefreshFailedError, ApiError):
+            raise  # ApiError only comes from the token refresh here
         except Exception as e:
             logger.error("Error deleting", url=_redact_url(url), error_type=type(e).__name__)
             return False
