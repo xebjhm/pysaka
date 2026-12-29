@@ -192,7 +192,7 @@ Each scraper provides:
 
 ### Exceptions
 
-- `SakaError`: Base exception for all pysaka errors.
+- `SakaError`: Base exception of pysaka's errors, except `BlogDetailError` and `BlogGoneError` (see below).
 - `AuthError`: Authentication related errors.
 - `ApiError`: API request errors (includes `status_code` attribute): every failed or refused request except a 404. Also raised when a token refresh met a network error, a timeout or a 5xx: retry later, the sign-in is usually not lost.
 - `RateLimitedError`: HTTP 429 from the API; a subclass of `ApiError` with `retry_after` (seconds, or `None`).
@@ -201,7 +201,7 @@ Each scraper provides:
 - `BlogListError`: A blog or member list could not be read to its end (`reason`: refused, unreadable or network); a subclass of `ApiError`.
 - `BlogDetailError`: The page of one post could not be read; a subclass of `ValueError`.
 - `CredentialStoreError`: A strict credential call could not read or change the store.
-- `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410).
+- `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410); a plain `Exception`, not a `SakaError`.
 
 ## Contributing
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details.

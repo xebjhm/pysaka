@@ -28,13 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`KeyringStore.load_strict` / `delete_strict`), with
   `pysaka.credentials.CredentialStoreError` (`reason` `"unavailable"`,
   `"unreadable"` or `"not_deleted"`). They tell "no entry" from "the store
-  could not be read"; the older calls still answer `None` / `False` for both.
+  could not be read"; `load_session` still answers `None` for both, and
+  `delete_session` reports nothing.
 - `SyncManager.given_up_media()`: the media files that were given up and are
   still missing (see Changed). It reads from disk, so call it off the event
   loop. `SyncManager.prepare_messages` takes an optional `given_up=()`.
 - `Client.take_unavailable_reason(path)`: why the last download of that file
-  was refused (`http_404`, `http_410` or a refusal code), once. A hand-written
-  stand-in for `Client` that drives a `SyncManager` needs this method.
+  was refused (`http_404`, `http_410` or a refusal code), once.
 - `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) and `MEDIA_GIVE_UP_INTERVAL`
   (20 hours); `pysaka.client.REFRESH_429_COOLDOWN` (60 seconds) and
   `REFRESH_429_MAX_COOLDOWN` (15 minutes).
@@ -42,11 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Breaking:** `Client.refresh_access_token` and `Client.refresh_if_needed`
   now raise `ApiError` (`RateLimitedError` for HTTP 429) when the refresh meets
-  a network error, a timeout, a 5xx or an unreadable 200. Before, they started
-  a hidden browser and then raised `RefreshFailedError` ("please log in again")
-  although the session was still good. Migration: callers that catch only
-  `AuthError` (or its two subclasses) around a refresh must also catch
-  `ApiError`, keep the session, and try again later.
+  a network error, a timeout, a 5xx or a 200 whose body is not JSON, and they
+  try no other refresh path after it. Before, they went on to the cookies,
+  started a hidden browser and then raised `RefreshFailedError` ("please log
+  in again") although the session was still good. A 5xx and a 429 carry
+  their `status_code`, the others have none; a network error or a timeout is
+  the `__cause__`, a body that is not JSON is not kept. Migration: callers
+  that catch only `AuthError` (or its two subclasses) around a refresh must
+  also catch `ApiError`, keep the session, and try again later.
 - When a refresh got no answer (an `ApiError` other than a 429 or a connection
   that was never made, or a cancellation while the request was out) and a later
   refresh with the same credential, from any `Client` in the process, is told
@@ -56,32 +59,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `Client.fetch_json` returns `None` only for a 404. A refusal
   (another 4xx, a lasting 401), a network error, a timeout, a body that cannot
   be parsed and a 200 whose body is `null` now raise `ApiError`
-  (`RateLimitedError` for a 429); `status_code` is the HTTP status, or `None`
-  when there was no answer to read. Migration: catch `ApiError` wherever
-  `None` was taken to mean "failed".
+  (`RateLimitedError` for a 429). `status_code` is the HTTP status of the
+  answer, also when its body could not be parsed, and `None` for a network
+  error or a timeout (kept as `__cause__`). Migration: catch `ApiError`
+  wherever `None` was taken to mean "failed".
 - **Breaking:** `Client.get_groups` raises `ApiError` on every failure, a 404
   included, so `[]` now means "no groups". Before, a refused request also
-  gave `[]`.
+  gave `[]`. The error for a 404 or for an answer that is not a list has no
+  `status_code`. Migration: code that took an empty list for a failure
+  (`if not groups:`) must catch `ApiError`.
 - **Breaking:** `Client.get_members`, `get_messages`, `get_news`, `get_tags`,
   `get_fc_contents`, `get_organizations`, `get_products`, `get_profile`,
   `get_account`, `get_letters`, `get_past_messages`,
   `get_subscription_streak` and `mark_group_read` raise `ApiError` when the
-  request is refused or fails. They keep their empty value for a 404 only
-  (`get_messages` without a cursor raises for a 404 too). `Client.get_member`
-  still returns `None` for a 4xx, and raises for a lasting 401 or an
-  unreadable body.
+  request is refused or fails. Of the failures, only a 404 still gives their
+  empty value (`get_messages` without a cursor raises for a 404 too); a 200
+  answer without entries, or without the expected list, gives it as before.
+  `Client.get_member` returns `None` for a 4xx other than 401 and 429 and for
+  a 200 it cannot read, and raises for a lasting 401, a 5xx, a network error
+  and a timeout. Migration: catch `ApiError` wherever the empty value was
+  taken to mean "failed".
 - **Breaking:** `Client.post_json`, `add_favorite`, `delete_json` and
   `remove_favorite` return `None` / `False` only for a 404 and raise
-  `ApiError` otherwise; a timeout is an `ApiError` (it was
-  `asyncio.TimeoutError`) and a 429 a `RateLimitedError`. `post_json` gives
-  the body of a 201 and `{}` for a 204, which used to read as failures.
+  `ApiError` otherwise (`RateLimitedError` for a 429). Before, `post_json`
+  and `add_favorite` returned `None` for a refusal and let a timeout out as
+  `asyncio.TimeoutError`, and `delete_json` and `remove_favorite` returned
+  `False` for every failure, a network error, a timeout and a 5xx included.
+  `post_json` gives the body of a 201 and `{}` for a 204, which used to read
+  as failures. Migration: catch `ApiError` around these calls; `None` /
+  `False` now only means "not there".
 - **Breaking:** the blog scrapers' `get_blogs_metadata`, `get_blogs` and
-  `get_members` raise `BlogListError` for a refused page, an unreadable
-  answer, a network error or a timeout, after the entries read so far. Before,
-  a listing ended silently at a failed page and `get_members` returned `{}`,
-  so a failure read as "the end" or "nobody". Migration: catch
-  `BlogListError`, and treat a list as complete only when the loop ended
-  without an exception. Handlers for `aiohttp.ClientError` and
+  `get_members` raise `BlogListError` for a refused page, an answer that
+  cannot be decoded (on Nogizaka also one without its `data` list), a network
+  error or a timeout, after the entries read so far. Before, a listing ended
+  silently at a failed page and `get_members` returned `{}`, so a failure
+  read as "the end" or "nobody". Migration: catch `BlogListError` and do not
+  record a list as complete when it was raised; with `get_blogs`, also look
+  at `skipped`, because a post whose own page was refused is left out without
+  an exception. One limit remains on Hinatazaka and Sakurazaka: a page that
+  answers 200 without any post entry (a maintenance page, for example) ends
+  the listing like the real end, and `get_members` returns `{}` for a page
+  without a member (on Nogizaka: for a list without a named active member).
+  Both are logged (`blog_list_page_without_entries`,
+  `member_list_without_members`); do not take `{}` as "the group has no
+  members". Handlers for `aiohttp.ClientError` and
   `asyncio.TimeoutError` around these three calls are no longer needed. Any
   other exception from a caller's own session passes through unchanged, and
   so does cancellation; the one exception is a `ValueError` on a post's own
@@ -89,23 +110,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `get_blog_detail` raises `BlogDetailError` for every page that
   answered but could not be read. Hinatazaka and Sakurazaka used to return an
   empty post for a page without content; Nogizaka read an answer without a
-  `data` list as "not found". "Not found" stays a plain `ValueError`, and
-  network errors and timeouts are still raised as they come, so keep those
-  handlers there.
+  `data` list as "not found". Migration: catch `BlogDetailError` before
+  `ValueError` (it is one) and try the post again later. "Not found" stays a
+  plain `ValueError`, and network errors and timeouts are still raised as
+  they come, so keep those handlers there.
 - Nogizaka listings: a post whose date is `null` or cannot be parsed is kept
   with `published_at=None` (handle `None` when sorting or formatting); a post
   without readable text is a `SkippedPost` in `get_blogs`, not an empty post;
   rows without a `code` are passed over with one log line per page, and a page
-  that has only such rows raises `BlogListError("unreadable")`.
+  that has only such rows raises `BlogListError("unreadable")`. `title`,
+  `url`, `member_id` and `member_name` are `""` where the API sends `null`
+  (they were `None`), and a number there becomes text.
 - `SyncManager.sync_member` gives up on a media file that is gone for good.
   A file that answers 404 or 410, or whose address is refused, is counted;
   after `MEDIA_GIVE_UP_TRIES` tries at least `MEDIA_GIVE_UP_INTERVAL` apart
   it is recorded in `sync_state.json` and no longer holds the cursor. Before,
-  one such file held the cursor for good. If the message later comes back
-  with an address that works, the file is asked for again.
+  one such file held the cursor for good. A file given up because its address
+  was refused is asked for again when the message comes back with one that is
+  accepted; one given up for a 404, a 410 or a refused redirect is not
+  (`reconcile_member_media` still tries it).
   `SyncManager.process_media_queue` counts the tries and saves
   `sync_state.json` once when a count changed; pass queue items on unchanged
   (they carry a new key, `state_key`).
+- **Breaking:** `SyncManager.process_media_queue` calls
+  `Client.take_unavailable_reason(path)` after a failed download. Migration:
+  a hand-written stand-in for `Client` that drives a `SyncManager` needs that
+  method; returning `None` is enough.
 - After a 429 on a token refresh, `Client.refresh_access_token` (and every
   request that needs a refresh) raises `RateLimitedError` without sending a
   request until the wait is over: the server's `Retry-After`, at most
@@ -130,12 +160,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (at most five copies are kept). Before, the damaged file was overwritten.
 - The automatic Chromium download in `BrowserAuth.refresh_token_headless` no
   longer blocks the event loop, and a failed download is reported as failed.
+  It is stopped after 15 minutes and not resumed; on a slow line, install
+  Chromium yourself first (see `auto_install` in `docs/API.md`).
 
 ### Security
-- `BrowserAuth` and the token refresh no longer log file paths, full URLs, or
-  the error text of Playwright or the credential store, only the error type
-  and a reason. The body of a 400 answer to a token refresh is no longer
-  logged, only its status and length.
+- `BrowserAuth` and the token refresh no longer log file paths, URLs that can
+  carry sign-in data, or the error text of Playwright or the credential store,
+  only the error type and a reason. The body of a 400 answer to a token
+  refresh is no longer logged, only its status and length.
 
 ## [0.4.10] - 2026-12-16
 

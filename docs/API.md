@@ -54,10 +54,16 @@ example in different threads).
 `get_subscription_streak`, `mark_group_read`) raises `RateLimitedError` (a subclass of `ApiError`)
 on HTTP 429 and `ApiError` on every other failure: a refused request (403, any 4xx other than 404,
 a 401 that stays after a successful token refresh), a server error (5xx), a network error, a timeout,
-or an answer that cannot be read. `status_code` holds the HTTP status (200 for a success answer whose
-body is `null`), or `None` for a network error, a timeout or a body that cannot be parsed. `SessionExpiredError` / `RefreshFailedError` mean the sign-in is lost. The empty value
-(`None`, `[]` or `False`) is returned only for HTTP 404 ("nothing there"), with two exceptions:
-`get_groups` raises then too, and `get_member` also returns `None` for a refused lookup.
+or an answer that cannot be read. `status_code` holds the HTTP status of the answer (200 for a success
+answer whose body is `null` or cannot be parsed). It is `None` when there was no answer (a network error
+or a timeout, kept as `__cause__`) and when the SDK itself rejects an answer (`get_groups`, and the
+pagination checks of `get_messages`). An answer that cannot be parsed is not kept as `__cause__`: the
+parse error holds the body or the request headers. `SessionExpiredError` means the sign-in is lost;
+`RefreshFailedError` means that no refresh path worked, which can also happen offline (see its section).
+Of the failures, only HTTP 404 ("nothing there") gives the empty value (`None`, `[]` or `False`), with
+two exceptions: `get_groups` raises then too, and `get_member` also returns `None` for a refused lookup
+and for a 200 it cannot read. An answer without entries, or without the expected list, gives the empty
+value too, so `[]` does not prove a 404.
 `post_json`, `delete_json`, `add_favorite` and `remove_favorite` follow the same rules.
 
 #### `__init__(group: Union[Group, str] = Group.HINATAZAKA46, access_token: str = None, refresh_token: str = None, cookies: dict = None, app_id: str = None, user_agent: str = None, auth_dir: Union[str, Path] = None, use_token_storage: bool = False, platform: str = "web", timeline_min_interval: float = 0.0)`
@@ -166,7 +172,10 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `order=asc` probe confirms the timeline start), or a page that replays
   already-collected messages; or a page that has rows but none with an integer
   `id` (nothing usable, so the room is never read as empty). On HTTP 429 it
-  raises `RateLimitedError` instead of returning an empty list.
+  raises `RateLimitedError` instead of returning an empty list. A first page answered
+  with 404 is asked for once more after a token refresh, so `SessionExpiredError` or
+  `RefreshFailedError` from that refresh is raised here too (a client that holds only an
+  access token gets `RefreshFailedError` for a closed room).
 
 #### `download_file(session, url: str, filepath: Path, timestamp: str = None) -> bool`
 - **url**: Signed media URL. Failure logs carry only its scheme, host, port and path (never the
@@ -218,10 +227,10 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 #### `get_member(session, member_id: int) -> Optional[dict]`
 - **member_id**: The member's id.
 - **Returns**: The member dict (`id`, `name`, `thumbnail`, `phone_image`, ...) from
-  `GET /members/{id}`, or `None` when the server refused to show this member (a 4xx other than
-  401 and 429) or the body is not a JSON object. Works for members who are no
-  longer in any room's member list.
-- **Raises**: `ApiError` on a server (5xx) or network error or a lasting 401; `RateLimitedError`
+  `GET /members/{id}`, or `None` when the server does not show this member (a 4xx other than
+  401 and 429) or answered 200 with a body that is `null`, cannot be parsed or is not a JSON
+  object. Works for members who are no longer in any room's member list.
+- **Raises**: `ApiError` on a server error (5xx), a network error, a timeout or a lasting 401; `RateLimitedError`
   on HTTP 429; `SessionExpiredError` / `RefreshFailedError` on auth failures
   (propagated from `fetch_json`).
 
@@ -567,7 +576,10 @@ after the last counted one and answered with 404, 410 or a refused URL, the file
 `Media given up`), and the cursor moves on at the next sync. Other failures never count.
 - The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing
   and `reconcile_member_media` still tries it. A file given up for its URL is queued again when the
-  message comes back with an acceptable one. A force resync (deleting `sync_state.json`) starts over.
+  message comes back with an acceptable one; a file given up for a 404, a 410 or a refused redirect is
+  not. A force resync (deleting `sync_state.json`) starts over.
+- When `sync_state_problem` is `"unreadable"` the state was not loaded and this list is empty: check
+  that first.
 - **Returns**: One dict per file: `group_id`, `member_id`, `message_id`, `media_type`, `timestamp`,
   `reason` (see `download_file`), `tries`, `given_up_at` (ISO, UTC). A file that is on disk by now is
   left out. Looks at the disk: call it off the event loop.
@@ -812,9 +824,12 @@ Scraper for Hinatazaka46 official blog (www.hinatazaka46.com).
 All scrapers implement:
 
 ##### `get_members() -> dict[str, str]`
-- **Returns**: Dictionary mapping `member_id` to `member_name` for active members.
-- **Raises**: `BlogListError` if the list could not be read, network errors and timeouts included. Other
-  exceptions pass through as for `get_blogs_metadata`.
+- **Returns**: Dictionary mapping `member_id` to `member_name` for active members. Empty when the site
+  answered 200 but no member could be read from the answer (warning `member_list_without_members`), for
+  example a maintenance page on Hinatazaka or Sakurazaka: do not take `{}` as "the group has no members".
+- **Raises**: `BlogListError` if the list was refused or could not be decoded (on Nogizaka also: has no
+  usable `data` list), network errors and timeouts included. Other exceptions pass through as for
+  `get_blogs_metadata`.
 
 ##### `get_members_with_thumbnails() -> list[MemberInfo]`
 - **Returns**: List of `MemberInfo` (id, name, thumbnail_url) for active members. Unlike `get_members`, a
@@ -836,7 +851,9 @@ Fast metadata-only listing (parses list pages only, **no** detail fetches).
   `aiohttp.ClientError` or a timeout, or, in `get_blogs`, a `ValueError` on a post's own page (it counts
   as an unreadable post); cancellation always does.
   Ending without an exception means that the end of the list, `since_date`, `max_pages` or the safety
-  cap (logged) was reached.
+  cap of 100 pages (logged) was reached. On Hinatazaka and Sakurazaka a page that answers 200 without any
+  post entry is taken as the end of the list (info `blog_list_page_without_entries`), so a page served
+  with 200 that is not a list page, such as a maintenance page, cannot be told from the end.
 
 ##### `get_blogs(member_id: str, since_date: datetime = None, *, skipped: list[SkippedPost] = None) -> AsyncIterator[BlogEntry]`
 Full-content listing (**slow** — fetches detail per blog; for indexing use
@@ -925,11 +942,13 @@ Base exception for all pysaka errors.
 Authentication related errors. Subclass of `SakaError`.
 
 ### `ApiError`
-API request errors: every failed request except a 404 (see "Errors of the GET methods") and a lost
-sign-in. Subclass of `SakaError`. Also raised by a token refresh
-that met a network error, a timeout or a 5xx: a passing failure to retry, usually not a lost sign-in.
+API request errors: every failed request other than a lost sign-in. A 404 gives the empty value instead,
+unless the method's section says that it raises (see "Errors of the GET methods"). Subclass of
+`SakaError`. Also raised by a token refresh that met a network error, a timeout, a 5xx or a 200 whose
+body is not JSON: a passing failure to retry, usually not a lost sign-in.
 
-- **status_code**: `Optional[int]` - HTTP status code that caused the error.
+- **status_code**: `Optional[int]` - the HTTP status of the answer; `None` when there was no answer, when
+  the SDK rejected the answer itself, and for a failed token refresh other than a 5xx or a 429.
 
 ```python
 from pysaka import ApiError
@@ -976,11 +995,13 @@ already yielded are valid, but the list is not complete: do not record it as suc
 ```python
 from pysaka.blog import BlogListError
 
-complete = False
+ended_without_error = False
 try:
-    async for entry in scraper.get_blogs_metadata(member_id, max_pages=1000):
+    async for entry in scraper.get_blogs_metadata(member_id, max_pages=100):
         store(entry)
-    complete = True
+    # The end of the list, or a limit (max_pages, the safety cap of 100 pages). On Hinatazaka and
+    # Sakurazaka also a page that answered 200 without entries: see get_blogs_metadata.
+    ended_without_error = True
 except BlogListError as e:
     print(f"List stopped early ({e.reason}, status {e.status_code}); try again later")
 ```
@@ -1018,8 +1039,9 @@ except SessionExpiredError:
 ```
 
 ### `RefreshFailedError`
-Raised when all token refresh attempts fail unexpectedly. This indicates a potential bug or unexpected server behavior.
-Not raised when the refresh request itself could not be answered (network error, timeout, 429, 5xx or an unreadable 200):
+Raised when no token refresh path worked: no refresh credentials are configured, or every available
+path was refused or failed.
+Not raised when the refresh request itself could not be answered (network error, timeout, 429, 5xx or a 200 whose body is not JSON):
 that is an `ApiError`. A failed headless browser refresh still raises it, also when it failed because the
 PC is offline (a client with only an `auth_dir`, or one whose other credentials were refused).
 

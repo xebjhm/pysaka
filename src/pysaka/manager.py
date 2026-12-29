@@ -573,9 +573,15 @@ class SyncManager:
         A file is given up after ``MEDIA_GIVE_UP_TRIES`` failed tries, each at least
         ``MEDIA_GIVE_UP_INTERVAL`` seconds after the last (``pysaka.config``), all
         answered with "does not exist" (404, 410) or refused for their URL. From then
-        on it is not queued again and no longer holds the member's cursor. The message
-        itself stays archived, :meth:`scan_member_media` still lists the file as
-        missing, and :meth:`reconcile_member_media` still tries it.
+        on it is not queued again and no longer holds the member's cursor; only a
+        file given up for its URL is queued again, when the message comes back with
+        an acceptable one. The message itself stays archived,
+        :meth:`scan_member_media` still lists the file as missing, and
+        :meth:`reconcile_member_media` still tries it. A sync state that was deleted
+        starts the count over.
+
+        Empty when the sync state was not loaded (``sync_state_problem`` is
+        ``"unreadable"``): check that first.
 
         Blocking (looks at the disk). Returns one dict per file: ``group_id``,
         ``member_id``, ``message_id``, ``media_type``, ``timestamp``, ``reason`` (see
@@ -1895,10 +1901,10 @@ class SyncManager:
                     preserved_existing=len(existing_msgs),
                 )
                 messages = await fetch_for_member(None, recovery=True)
-                # Fail closed: an empty full-history re-fetch is indistinguishable
-                # from a passing one (get_messages without a cursor raises on every
-                # failure, but a room that has messages can also answer with an
-                # empty list for a moment). Writing here would
+                # Fail closed: an empty full-history re-fetch does not prove an empty
+                # room (get_messages without a cursor raises on every failure, but a
+                # room that has messages can also answer with an empty list for a
+                # moment). Writing here would
                 # overwrite a corrupt/short file with an EMPTY archive and advance
                 # the cursor — the exact truncation recovery exists to prevent. So
                 # skip the write and the cursor advance and retry next sync. Any
