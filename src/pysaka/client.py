@@ -337,7 +337,7 @@ class Client:
         self._timeline_short_circuited = 0
         self.timeline_min_interval = timeline_min_interval
 
-        # Destination -> why its last download can never succeed (take_unavailable_reason).
+        # Destination -> the reason its last download left for take_unavailable_reason.
         self._unavailable_media: dict[Path, str] = {}
 
         # Platform profile: "web" (default) mimics the browser client;
@@ -1517,7 +1517,8 @@ class Client:
         Returns:
             True if a non-empty file exists at ``filepath`` afterward, else False.
             When the last answer said the file does not exist (404, 410) or the
-            URL was refused, :meth:`take_unavailable_reason` tells which.
+            URL was refused, :meth:`take_unavailable_reason` tells which; it
+            tells a last answer of 403 only when asked for it.
         """
         self._unavailable_media.pop(filepath, None)
         if not url:
@@ -1575,18 +1576,27 @@ class Client:
         # error_type only ever holds an exception type; other failures are a reason.
         detail = {"error_type": last_err} if last_err_is_type else {"reason": last_err}
         logger.error("Download ultimately failed", url=safe_url, **detail)
-        if last_err in ("status 404", "status 410"):
+        if last_err in ("status 403", "status 404", "status 410"):
             self._unavailable_media[filepath] = last_err.replace("status ", "http_")
         return False
 
-    def take_unavailable_reason(self, filepath: Path) -> Optional[str]:
+    def take_unavailable_reason(self, filepath: Path, *, include_conditional: bool = False) -> Optional[str]:
         """Why the last :meth:`download_file` to ``filepath`` can never succeed, else None.
 
         ``http_404`` or ``http_410``, or the ``reason`` code of ``Download refused``.
         None after a success and after a failure that may pass (network error, 5xx,
         403, a truncated body). The answer is forgotten once taken.
+
+        With ``include_conditional=True`` a download whose last answer was 403 gives
+        ``http_403``. That reason is conditional: a 403 alone does not tell a file
+        that is gone from a refusal that would meet every file, so it stands for
+        "unavailable" only when another file was fetched in the same run (see
+        :meth:`SyncManager.settle_media_run`).
         """
-        return self._unavailable_media.pop(filepath, None)
+        reason = self._unavailable_media.pop(filepath, None)
+        if reason == "http_403" and not include_conditional:
+            return None
+        return reason
 
     async def download_message_media(
         self, session: aiohttp.ClientSession, message: dict[str, Any], output_dir: Path

@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `pysaka.manager.MediaRun`, the keyword `run=` of
+  `SyncManager.process_media_queue` and `SyncManager.settle_media_run(run)`:
+  a media file that keeps answering 403 can now be given up. Create one
+  `MediaRun` per sync, pass it to every `process_media_queue` call of that
+  sync and settle it once at the end. A file whose download ended on 403 is
+  held in the run; the settle counts one failed try for it (reason
+  `http_403`, the rule of `given_up_media`: 5 tries, 20 hours apart) only
+  when the same run downloaded at least one file. Before, a 403 was never
+  counted, so such a file was asked for at every sync for ever. Without
+  `run=` that is still so, and a run that is not settled counts nothing.
+- `Client.take_unavailable_reason(path, include_conditional=True)` also
+  answers `http_403` after a download whose last answer was 403. Without the
+  keyword the answer is unchanged (`None` after a 403).
+
 ### Changed
+- With `run=`, `SyncManager.process_media_queue` calls
+  `Client.take_unavailable_reason(path, include_conditional=True)`. A
+  hand-written stand-in for `Client` that drives a `SyncManager` with a run
+  must accept that keyword. Without `run=` the call is unchanged.
 - `Client.get_messages` no longer refreshes the token and asks again when the
   first page comes back without data (a 404, for example a closed room, or an
   empty object). Before, that page started one token refresh and a second
