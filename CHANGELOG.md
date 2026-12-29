@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 ### Added
 - `SyncManager.sync_state_problem`: `None` after a normal load, `"unreadable"`
   when `sync_state.json` could not be read (locked, or on a drive that is not
@@ -744,7 +746,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure credential storage via system keyring
 - Token refresh without storing plaintext credentials
 
-[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.4.10...HEAD
+[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/xebjhm/pysaka/compare/v0.4.10...v0.5.0
 [0.4.10]: https://github.com/xebjhm/pysaka/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/xebjhm/pysaka/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/xebjhm/pysaka/compare/v0.4.7...v0.4.8
