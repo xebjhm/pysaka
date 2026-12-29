@@ -146,6 +146,43 @@ async def test_refused_redirect_counts_as_a_try(manager, time_machine):
     assert manager.sync_state[KEY]["unavailable_media"]["101"]["reason"] == "redirect_ip_literal"
 
 
+@pytest.mark.parametrize(
+    ("headers", "reason"),
+    [({"Location": "http://10.0.0.1/login"}, "redirect_ip_literal"), ({}, "redirect_without_location")],
+)
+async def test_media_behind_a_refused_redirect_is_given_up(manager, time_machine, headers, reason):
+    answer = _answer(302)
+    answer.__aenter__.return_value.headers = headers
+    session = MagicMock()
+    session.get = MagicMock(return_value=answer)
+
+    for n in range(MEDIA_GIVE_UP_TRIES):
+        time_machine.move_to(START + timedelta(seconds=n * MEDIA_GIVE_UP_INTERVAL), tick=False)
+        assert manager.given_up_media() == []
+        queue: list = []
+        await manager.sync_member(MagicMock(), GROUP, MEMBER, queue, prefetched_messages=_rows())
+        assert [item["message_id"] for item in queue] == [101]
+        await manager.process_media_queue(session, queue)
+        assert manager.sync_state[KEY]["unavailable_media"]["101"]["tries"] == n + 1
+
+    (item,) = manager.given_up_media()
+    assert (item["message_id"], item["reason"], item["tries"]) == (101, reason, MEDIA_GIVE_UP_TRIES)
+    queue = []
+    await manager.sync_member(MagicMock(), GROUP, MEMBER, queue, prefetched_messages=_rows())
+    assert queue == []
+    assert manager.get_last_ts(79, 134) == NEWEST_TS
+
+
+async def test_counted_try_is_saved_without_another_sync(manager, time_machine):
+    """The sync saves before the media are asked for, so the media phase must save its count."""
+    time_machine.move_to(START, tick=False)
+    await _sync(manager, 404)
+
+    stored = json.loads(manager.state_file.read_text(encoding="utf-8"))
+    record = stored[KEY]["unavailable_media"]["101"]
+    assert (record["reason"], record["tries"]) == ("http_404", 1)
+
+
 async def test_late_success_drops_the_count(manager, time_machine):
     time_machine.move_to(START, tick=False)
     await _sync(manager, 404)
