@@ -2,7 +2,7 @@
 Critical path tests for pysaka library.
 
 Covers edge cases and regression scenarios that protect against:
-- Infinite retry loops in message fetching
+- A second request or a token refresh after a first timeline page without data
 - Path traversal via sanitize_name
 - JWT base64 padding corner cases
 - RefreshFailedError when all fallback plans fail

@@ -943,7 +943,6 @@ async def test_full_fetch_first_page_failure_raises(client, mock_session):
     from structlog.testing import capture_logs
 
     client.fetch_json = AsyncMock(return_value=None)
-    client.refresh_access_token = AsyncMock(return_value=False)
 
     with capture_logs() as logs, pytest.raises(ApiError) as exc:
         await client.get_messages(mock_session, group_id=7)
@@ -990,6 +989,24 @@ async def test_first_page_404_is_asked_once_and_starts_no_token_refresh(client, 
 
 
 @pytest.mark.asyncio
+async def test_first_page_that_is_an_empty_object_is_treated_as_a_404(client, mock_session):
+    """A 200 whose body is ``{}`` is a first page without data too: one GET, no
+    token refresh (the client holds only an access token, so one would raise
+    ``RefreshFailedError``), ``[]`` with a cursor and ``ApiError`` without."""
+    answer = mock_session.get.return_value.__aenter__.return_value
+    answer.status = 200
+    answer.json.return_value = {}
+
+    assert await client.get_messages(mock_session, group_id=7, since_ts="2026-01-01T00:00:00Z") == []
+    assert mock_session.get.call_count == 1
+
+    with pytest.raises(ApiError, match="on the first page"):
+        await client.get_messages(mock_session, group_id=7)
+    assert mock_session.get.call_count == 2
+    mock_session.post.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_first_page_401_is_still_refreshed_and_asked_again(client, mock_session):
     """A 401 is the one answer to a page that starts a token refresh (inside the
     request helper); the page is then asked for once more."""
@@ -1014,7 +1031,6 @@ async def test_incremental_fetch_first_page_failure_returns_empty(client, mock_s
     """With a cursor, a failed first page keeps today's behaviour: ``[]`` (nothing
     collected, so the caller's cursor cannot move past anything)."""
     client.fetch_json = AsyncMock(return_value=None)
-    client.refresh_access_token = AsyncMock(return_value=False)
 
     assert await client.get_messages(mock_session, group_id=7, **cursor) == []
 

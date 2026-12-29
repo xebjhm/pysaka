@@ -118,23 +118,27 @@ def _lock_for(path: Path) -> threading.Lock:
 class MediaRun:
     """What the media downloads of one sync saw. The caller holds it; the manager keeps no copy.
 
-    Create one per sync, pass it as ``run=`` to every
-    :meth:`SyncManager.process_media_queue` call of that sync, and give it to
-    :meth:`SyncManager.settle_media_run` once, after the last call. A file that
-    :meth:`SyncManager.sync_member` queued and whose download ended on HTTP 403 is
-    only held here, because a 403 alone does not tell a file that is gone from a
-    refusal that would meet every file. The settle counts each held file as one
-    failed try when the same run downloaded at least one file. A run that is
-    dropped without a settle counts nothing and leaves nothing behind.
+    Create one per :class:`SyncManager` and sync (never one for two managers),
+    pass it as ``run=`` to every :meth:`SyncManager.process_media_queue` call of
+    that sync, and give it to :meth:`SyncManager.settle_media_run` of the same
+    manager once, after the last call. A file that :meth:`SyncManager.sync_member`
+    queued and whose download ended on HTTP 403 is only held here, because a 403
+    alone does not tell a file that is gone from a refusal that would meet every
+    file. The settle counts each held file that is still missing as one failed
+    try when the same run downloaded at least one file. A run that is dropped
+    without a settle counts nothing and leaves nothing behind.
 
     Attributes:
         fetched: Files downloaded during the run. A file that was already on disk
             and an item without a URL do not count.
         held: The queue item of each file held for a 403, by destination path.
+
+    Both start empty and are filled by the manager; they are not constructor
+    arguments.
     """
 
-    fetched: int = 0
-    held: dict[Path, dict[str, Any]] = field(default_factory=dict)
+    fetched: int = field(init=False, default=0)
+    held: dict[Path, dict[str, Any]] = field(init=False, default_factory=dict)
 
 
 class SyncManager:
@@ -2453,8 +2457,9 @@ class SyncManager:
                 after a failed one or when the item is refused (see below), so a
                 caller can count processed items.
             run: Optional :class:`MediaRun` of the sync this call belongs to: the
-                same object for every call of one sync, given to
-                :meth:`settle_media_run` after the last one.
+                same object for every call of one sync of this manager (one per
+                ``SyncManager`` and sync), given to :meth:`settle_media_run`
+                after the last one.
 
         A callback that raises is logged (``Media queue callback failed``, with
         the callback name and error type) and never stops the downloads.
@@ -2474,7 +2479,10 @@ class SyncManager:
         such a file that :meth:`sync_member` queued is held in the run, which also
         counts every file this call downloaded (queued by :meth:`sync_member` or
         not); :meth:`settle_media_run` decides about the held files. Without
-        ``run`` nothing is kept about a 403.
+        ``run`` the manager keeps nothing about a 403. (The client holds what a
+        path's last download left for :meth:`Client.take_unavailable_reason`, a 403
+        as a 404, until it is taken or that path is downloaded again; for an item
+        without ``state_key`` nothing here takes it.)
 
         Returns:
             Dict mapping member_dir to {message_id: metadata_dict} for downloaded media.
@@ -2576,27 +2584,38 @@ class SyncManager:
     def settle_media_run(self, run: MediaRun) -> dict[str, int]:
         """Decide about the files that ``run`` held for a 403; call it once, after the sync's last media queue.
 
-        When the run downloaded at least one file, each held file gets one failed
-        try counted with the reason ``http_403``, by the rule of every other reason
-        (``MEDIA_GIVE_UP_TRIES`` tries, ``MEDIA_GIVE_UP_INTERVAL`` apart; see
-        :meth:`given_up_media`), and ``sync_state`` is saved when a try was counted.
-        When the run downloaded nothing, nothing is counted and the held files are
-        asked for again at the next sync. Either way the run is emptied, so a second
-        settle counts nothing. Logs ``Media run settled`` with the three counts.
+        ``run`` must be one that only this manager was given (one per
+        ``SyncManager`` and sync): its held items are counted in this manager's
+        ``sync_state``.
+
+        When the run downloaded at least one file, each held file that is still
+        missing gets one failed try counted with the reason ``http_403``, by the
+        rule of every other reason (``MEDIA_GIVE_UP_TRIES`` tries,
+        ``MEDIA_GIVE_UP_INTERVAL`` apart; see :meth:`given_up_media`), and
+        ``sync_state`` is saved when a try was counted. A held file that is on disk
+        by now (for example because another queue item of the run fetched it) is
+        not counted. When the run downloaded nothing, nothing is counted and the
+        held files are asked for again at the next sync. Either way the run is
+        emptied, so a second settle counts nothing. Logs ``Media run settled``
+        with the three counts.
 
         It changes and saves ``sync_state`` the way :meth:`process_media_queue`
-        does: call it from the event loop, not from a worker thread.
+        does: call it from the event loop, not from a worker thread. It looks at
+        the disk at most once per held file.
 
         Returns:
-            ``{"held": n, "fetched": n, "counted": n}``: the files held for a 403,
-            the files the run downloaded, and the tries counted now (a try within
-            ``MEDIA_GIVE_UP_INTERVAL`` of the last counted one is not).
+            ``{"held": n, "fetched": n, "counted": n}``: the files held for a 403
+            (also those on disk by now), the files the run downloaded, and the
+            tries counted now (a try within ``MEDIA_GIVE_UP_INTERVAL`` of the last
+            counted one is not).
         """
         held, fetched = len(run.held), run.fetched
         counted = 0
         if fetched:
             for path, item in run.held.items():
-                counted += int(self._count_unavailable(item, path, "http_403"))
+                # A held file that is on disk by now is not unavailable.
+                if not media_file_is_present(path):
+                    counted += int(self._count_unavailable(item, path, "http_403"))
         run.held.clear()
         run.fetched = 0
         if counted:

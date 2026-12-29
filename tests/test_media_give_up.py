@@ -1,5 +1,6 @@
 """Media that does not exist any more stops holding the cursor back, and stays visible."""
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
@@ -420,3 +421,92 @@ async def test_client_tells_a_403_only_when_asked_for_it(client, tmp_path):
     assert await client.download_file(_session(403), URL, target) is False
     assert client.take_unavailable_reason(target) is None  # a 403 alone may pass
     assert client.take_unavailable_reason(target, include_conditional=True) is None  # and was forgotten
+
+
+async def test_file_fetched_by_another_item_of_the_same_call_is_not_counted(manager, time_machine):
+    """The same path twice in one queue: the download that ends on 403 finishes after the one that fetched it."""
+    time_machine.move_to(START, tick=False)
+    (item,) = await _queue(manager)
+    fetched = asyncio.Event()
+    refused = _answer(403)
+    answer = refused.__aenter__.return_value
+
+    async def answer_once_the_file_is_there():
+        await fetched.wait()
+        return answer
+
+    refused.__aenter__ = AsyncMock(side_effect=answer_once_the_file_is_there)
+    session = MagicMock()
+    session.get = MagicMock(side_effect=[refused, _answer(200, b"JPEG"), _answer(403), _answer(403)])
+
+    def on_item(ok):
+        if ok:
+            fetched.set()
+
+    run = MediaRun()
+    await manager.process_media_queue(session, [item, item], item_callback=on_item, run=run)
+    assert item["path"].read_bytes() == b"JPEG"
+    assert list(run.held) == [item["path"]]  # held by the download that ended last
+
+    assert manager.settle_media_run(run) == {"held": 1, "fetched": 1, "counted": 0}
+    assert not manager.sync_state[KEY].get("unavailable_media")
+
+
+async def test_held_file_fetched_later_through_an_item_without_state_key_is_not_counted(manager, time_machine):
+    time_machine.move_to(START, tick=False)
+    (item,) = await _queue(manager)
+    run = MediaRun()
+    await manager.process_media_queue(_session(403), [item], run=run)
+    unkeyed = {k: v for k, v in item.items() if k != "state_key"}  # the same file, queued by another caller
+    await manager.process_media_queue(_session(200, b"JPEG"), [unkeyed], run=run)
+
+    assert manager.settle_media_run(run) == {"held": 1, "fetched": 1, "counted": 0}
+    assert not manager.sync_state[KEY].get("unavailable_media")
+
+
+async def test_403_on_an_item_without_state_key_is_not_held(manager, time_machine):
+    """Callers add their own items to the queue (SakaDesk: backfill and letter media); those are never held."""
+    time_machine.move_to(START, tick=False)
+    run = MediaRun()
+    queue = [*await _queue(manager), _other_file(manager)]
+    await manager.process_media_queue(_session_by_file(p=200, q=403), queue, run=run)
+
+    assert run.held == {}
+    assert manager.settle_media_run(run) == {"held": 0, "fetched": 1, "counted": 0}
+    assert not manager.sync_state[KEY].get("unavailable_media")
+
+
+async def test_without_a_run_the_client_is_asked_with_the_path_alone(manager, time_machine, monkeypatch):
+    """A hand-written stand-in for ``Client`` whose method takes the path only keeps working."""
+    time_machine.move_to(START, tick=False)
+    asked = []
+
+    def take_unavailable_reason(path):
+        asked.append(path)
+        return "http_410"
+
+    monkeypatch.setattr(manager.client, "take_unavailable_reason", take_unavailable_reason)
+    queue = await _queue(manager)
+    await manager.process_media_queue(_session(500), queue)
+
+    assert asked == [queue[0]["path"]]
+    assert manager.sync_state[KEY]["unavailable_media"]["101"]["reason"] == "http_410"
+
+
+def test_settle_of_a_run_that_saw_nothing_logs_zeros(manager):
+    with capture_logs() as logs:
+        assert manager.settle_media_run(MediaRun()) == {"held": 0, "fetched": 0, "counted": 0}
+    assert logs == [{"event": "Media run settled", "log_level": "info", "held": 0, "fetched": 0, "counted": 0}]
+
+
+@pytest.mark.parametrize("counts", [{"fetched": 1}, {"held": {}}])
+def test_run_takes_no_counts_from_its_caller(counts):
+    with pytest.raises(TypeError):
+        MediaRun(**counts)
+
+
+def test_run_is_exported_from_the_package():
+    import pysaka
+
+    assert pysaka.MediaRun is MediaRun
+    assert "MediaRun" in pysaka.__all__

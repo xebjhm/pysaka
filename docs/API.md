@@ -567,8 +567,8 @@ Download every media item in `queue` and extract media metadata.
   never stops the queue.
 - **concurrency**: Deprecated and ignored — concurrency is governed by the
   caller's session/pool wrapper.
-- **run**: Optional `pysaka.manager.MediaRun` of the sync this call belongs to; pass the
-  same object to every call of one sync. Without it a file whose download ended on 403 is
+- **run**: Optional `pysaka.MediaRun` of the sync this call belongs to; pass the
+  same object to every call of one sync of this manager. Without it a file whose download ended on 403 is
   never counted. With it, such a file (when `sync_member` queued it) is held in the run,
   every file the call downloaded is counted there (one that was already on disk is not),
   and `settle_media_run` decides.
@@ -581,26 +581,32 @@ Download every media item in `queue` and extract media metadata.
 A file that keeps answering 403 is counted towards "given up" only in a sync that
 downloaded at least one file: a 403 alone does not tell a file that is gone from a
 refusal that would meet every file. One `process_media_queue` call cannot know what the
-other calls of the same sync downloaded, so the caller holds that state:
+other calls of the same sync downloaded, so the caller holds that state. `MediaRun()`
+takes no arguments; `fetched` and `held` are filled by the manager.
 
 ```python
-from pysaka.manager import MediaRun
+from pysaka import MediaRun
 
-run = MediaRun()                                    # one per sync
+run = MediaRun()                                    # one per SyncManager and sync
 for chunk in chunks:
     await manager.process_media_queue(session, chunk, run=run)
 manager.settle_media_run(run)                       # once, after the last call
 ```
 
-- `settle_media_run` counts one failed try (reason `http_403`) for each held file when
-  the run downloaded at least one file, by the rule of `given_up_media` (5 tries, 20
-  hours apart), saves `sync_state.json` when a try was counted, empties the run and logs
-  `Media run settled` (`held`, `fetched`, `counted`). When the run downloaded nothing,
-  nothing is counted.
+- `settle_media_run` counts one failed try (reason `http_403`) for each held file that
+  is still missing when the run downloaded at least one file, by the rule of
+  `given_up_media` (5 tries, 20 hours apart), saves `sync_state.json` when a try was
+  counted, empties the run and logs `Media run settled` (`held`, `fetched`, `counted`).
+  A held file that is on disk by the settle (another queue item of the run fetched it)
+  is not counted; `held` in the answer still includes it. When the run downloaded
+  nothing, nothing is counted.
 - **Returns**: `{"held": n, "fetched": n, "counted": n}`.
 - A run that is never settled counts nothing: the files are asked for again at the next
   sync, as without `run`. Nothing of a run is kept by the manager, so a sync that stops
-  early only has to drop the object. Use a new object for every sync.
+  early only has to drop the object. Use a new object for every sync of every
+  `SyncManager`: a run that two managers shared would let a download of one speak for a
+  403 of the other, and the settle would count the other's held items in this manager's
+  state.
 - It changes and saves the sync state: call it from the event loop, not from a worker
   thread.
 

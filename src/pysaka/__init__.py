@@ -7,7 +7,7 @@ from .config import (
 from .credentials import get_auth_dir, get_user_data_dir
 from .exceptions import ApiError, AuthError, RateLimitedError, RefreshFailedError, SakaError, SessionExpiredError
 from .logging import configure_logging
-from .manager import SyncManager
+from .manager import MediaRun, SyncManager
 from .utils import (
     get_jwt_remaining_seconds,
     is_jwt_expired,
@@ -24,6 +24,7 @@ __all__ = [
     "BrowserAuth",
     "sanitize_name",
     "SyncManager",
+    "MediaRun",
     "SakaError",
     "AuthError",
     "ApiError",

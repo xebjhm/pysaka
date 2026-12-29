@@ -8,14 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `pysaka.manager.MediaRun`, the keyword `run=` of
+- `pysaka.MediaRun` (also `pysaka.manager.MediaRun`), the keyword `run=` of
   `SyncManager.process_media_queue` and `SyncManager.settle_media_run(run)`:
   a media file that keeps answering 403 can now be given up. Create one
-  `MediaRun` per sync, pass it to every `process_media_queue` call of that
-  sync and settle it once at the end. A file whose download ended on 403 is
-  held in the run; the settle counts one failed try for it (reason
-  `http_403`, the rule of `given_up_media`: 5 tries, 20 hours apart) only
-  when the same run downloaded at least one file. Before, a 403 was never
+  `MediaRun()` per `SyncManager` and sync (it takes no arguments; never pass
+  one run to two managers), pass it to every `process_media_queue` call of
+  that sync and settle it once at the end. A file that `sync_member` queued
+  and whose download ended on 403 is held in the run; the settle counts one
+  failed try for it (reason `http_403`, the rule of `given_up_media`: 5
+  tries, 20 hours apart) only when the same run downloaded at least one file
+  and the held file is still missing at the settle. Before, a 403 was never
   counted, so such a file was asked for at every sync for ever. Without
   `run=` that is still so, and a run that is not settled counts nothing.
 - `Client.take_unavailable_reason(path, include_conditional=True)` also
@@ -32,9 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty object). Before, that page started one token refresh and a second
   request, so a closed room could raise `SessionExpiredError` or
   `RefreshFailedError` (always `RefreshFailedError` for a client that holds
-  only an access token). The page is asked for once and the result is the one
-  the second request used to give: `[]` with a cursor, `ApiError` without. A
-  page answered with 401 is still refreshed and asked for again.
+  only an access token). The page is asked for once and the result is what
+  the old code gave when the second request came back without data too: `[]`
+  with a cursor, `ApiError` without. (When the second request would have
+  brought rows, the old code returned them.) A page answered with 401 is
+  still refreshed and asked for again.
 
 ## [0.5.0] - 2026-12-29
 
