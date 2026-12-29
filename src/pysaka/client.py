@@ -704,9 +704,11 @@ class Client:
         the token and returns early if so.
 
         A refresh request that is not answered (network error, timeout) or is
-        answered with 429 or 5xx says nothing about the session: the refresh stops
-        there, without trying the remaining plans or starting a browser, and can be
-        retried later. The stored credentials are left as they are.
+        answered with 429, 5xx or a 200 whose body cannot be parsed as JSON says
+        nothing about the session: the refresh stops there, without trying the
+        remaining plans or starting a browser, and can be retried later. The stored
+        credentials are left as they are. (A 200 with an empty body is taken as a
+        refusal: the next plan is tried.)
 
         The answer may have been lost after the server had already replaced the
         session cookie; the same holds for a refresh cancelled while under way, but
@@ -1049,8 +1051,8 @@ class Client:
 
         Raises:
             ApiError: If the refresh could not be asked for now (network error,
-                timeout, 5xx, or 429 as ``RateLimitedError``). Retry later; the
-                sign-in is usually not lost.
+                timeout, 5xx, a 200 whose body is not JSON, or 429 as
+                ``RateLimitedError``). Retry later; the sign-in is usually not lost.
             SessionExpiredError: If refresh fails due to invalidated session.
             RefreshFailedError: If the token is expired and no refresh path is
                 available (no refresh_token/cookies/auth_dir), or all refresh

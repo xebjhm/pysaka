@@ -42,10 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Breaking:** `Client.refresh_access_token` and `Client.refresh_if_needed`
   now raise `ApiError` (`RateLimitedError` for HTTP 429) when the refresh meets
-  a network error, a timeout, a 5xx or a 200 whose body is not JSON, and they
-  try no other refresh path after it. Before, they went on to the cookies,
-  started a hidden browser and then raised `RefreshFailedError` ("please log
-  in again") although the session was still good. A 5xx and a 429 carry
+  a network error, a timeout, a 5xx or a 200 whose body cannot be parsed as
+  JSON, and they try no other refresh path after it (an empty 200 body is
+  taken as a refusal: the next path is tried). Before, they went on to the
+  cookies, started a hidden browser and then raised `RefreshFailedError`
+  ("please log in again") although the session was still good. A 5xx and a 429 carry
   their `status_code`, the others have none; a network error or a timeout is
   the `__cause__`, a body that is not JSON is not kept. Migration: callers
   that catch only `AuthError` (or its two subclasses) around a refresh must
@@ -73,37 +74,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `get_account`, `get_letters`, `get_past_messages`,
   `get_subscription_streak` and `mark_group_read` raise `ApiError` when the
   request is refused or fails. Of the failures, only a 404 still gives their
-  empty value (`get_messages` without a cursor raises for a 404 too); a 200
-  answer without entries, or without the expected list, gives it as before.
+  empty value (`get_messages` without a cursor raises for a 404 too). A 200
+  answer without entries gives it as before, and so does one without the
+  expected list for the calls that read a named list (`get_news`, `get_tags`,
+  `get_fc_contents`, `get_organizations`, `get_products`, `get_letters`,
+  `get_past_messages`).
   `Client.get_member` returns `None` for a 4xx other than 401 and 429 and for
   a 200 it cannot read, and raises for a lasting 401, a 5xx, a network error
   and a timeout. Migration: catch `ApiError` wherever the empty value was
   taken to mean "failed".
 - **Breaking:** `Client.post_json`, `add_favorite`, `delete_json` and
   `remove_favorite` return `None` / `False` only for a 404 and raise
-  `ApiError` otherwise (`RateLimitedError` for a 429). Before, `post_json`
-  and `add_favorite` returned `None` for a refusal and let a timeout out as
-  `asyncio.TimeoutError`, and `delete_json` and `remove_favorite` returned
-  `False` for every failure, a network error, a timeout and a 5xx included.
+  `ApiError` otherwise (`RateLimitedError` for a 429). Before, a refusal
+  gave `None` (`post_json`) or `False` (`add_favorite`) and a timeout came
+  out as `asyncio.TimeoutError`, and `delete_json` and `remove_favorite`
+  returned `False` for every failure, a network error, a timeout and a 5xx
+  included.
   `post_json` gives the body of a 201 and `{}` for a 204, which used to read
   as failures. Migration: catch `ApiError` around these calls; `None` /
   `False` now only means "not there".
 - **Breaking:** the blog scrapers' `get_blogs_metadata`, `get_blogs` and
   `get_members` raise `BlogListError` for a refused page, an answer that
   cannot be decoded (on Nogizaka also one without its `data` list), a network
-  error or a timeout, after the entries read so far. Before, a listing ended
-  silently at a failed page and `get_members` returned `{}`, so a failure
-  read as "the end" or "nobody". Migration: catch `BlogListError` and do not
+  error or a timeout, after the entries read so far. Before, a refused page
+  ended a listing without an exception and `get_members` returned `{}`, so a
+  refusal read as "the end" or "nobody", and network errors and timeouts came
+  out as `aiohttp.ClientError` / `asyncio.TimeoutError`. Migration: catch
+  `BlogListError` (move what your handlers for those two did to it) and do not
   record a list as complete when it was raised; with `get_blogs`, also look
   at `skipped`, because a post whose own page was refused is left out without
   an exception. One limit remains on Hinatazaka and Sakurazaka: a page that
   answers 200 without any post entry (a maintenance page, for example) ends
   the listing like the real end, and `get_members` returns `{}` for a page
   without a member (on Nogizaka: for a list without a named active member).
-  Both are logged (`blog_list_page_without_entries`,
-  `member_list_without_members`); do not take `{}` as "the group has no
-  members". Handlers for `aiohttp.ClientError` and
-  `asyncio.TimeoutError` around these three calls are no longer needed. Any
+  Both are logged (`blog_list_page_without_entries` or, on Sakurazaka,
+  `blog_list_page_without_new_entries`; `member_list_without_members`); do
+  not take `{}` as "the group has no members". Handlers for `aiohttp.ClientError` and
+  `asyncio.TimeoutError` around these three calls no longer match. Any
   other exception from a caller's own session passes through unchanged, and
   so does cancellation; the one exception is a `ValueError` on a post's own
   page in `get_blogs`, which counts as an unreadable post.

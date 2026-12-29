@@ -62,8 +62,9 @@ parse error holds the body or the request headers. `SessionExpiredError` means t
 `RefreshFailedError` means that no refresh path worked, which can also happen offline (see its section).
 Of the failures, only HTTP 404 ("nothing there") gives the empty value (`None`, `[]` or `False`), with
 two exceptions: `get_groups` raises then too, and `get_member` also returns `None` for a refused lookup
-and for a 200 it cannot read. An answer without entries, or without the expected list, gives the empty
-value too, so `[]` does not prove a 404.
+and for a 200 it cannot read. An answer without entries gives the empty value too, and so does an answer
+without the expected list for the methods that read a named list (`get_news`, `get_tags`, `get_fc_contents`, `get_organizations`, `get_products`, `get_letters`, `get_past_messages`),
+so `[]` does not prove a 404.
 `post_json`, `delete_json`, `add_favorite` and `remove_favorite` follow the same rules.
 
 #### `__init__(group: Union[Group, str] = Group.HINATAZAKA46, access_token: str = None, refresh_token: str = None, cookies: dict = None, app_id: str = None, user_agent: str = None, auth_dir: Union[str, Path] = None, use_token_storage: bool = False, platform: str = "web", timeline_min_interval: float = 0.0)`
@@ -852,8 +853,9 @@ Fast metadata-only listing (parses list pages only, **no** detail fetches).
   as an unreadable post); cancellation always does.
   Ending without an exception means that the end of the list, `since_date`, `max_pages` or the safety
   cap of 100 pages (logged) was reached. On Hinatazaka and Sakurazaka a page that answers 200 without any
-  post entry is taken as the end of the list (info `blog_list_page_without_entries`), so a page served
-  with 200 that is not a list page, such as a maintenance page, cannot be told from the end.
+  post entry is taken as the end of the list (info `blog_list_page_without_entries`; on Sakurazaka
+  `blog_list_page_without_new_entries` when the page has list boxes but no new post in them), so a page
+  served with 200 that is not a list page, such as a maintenance page, cannot be told from the end.
 
 ##### `get_blogs(member_id: str, since_date: datetime = None, *, skipped: list[SkippedPost] = None) -> AsyncIterator[BlogEntry]`
 Full-content listing (**slow** — fetches detail per blog; for indexing use
@@ -936,7 +938,7 @@ from pysaka.blog import MemberInfo
 ## Exceptions
 
 ### `SakaError`
-Base exception for all pysaka errors.
+Base exception of pysaka's errors, except `BlogDetailError` and `BlogGoneError` (see their sections).
 
 ### `AuthError`
 Authentication related errors. Subclass of `SakaError`.

@@ -572,10 +572,10 @@ class SyncManager:
 
         A file is given up after ``MEDIA_GIVE_UP_TRIES`` failed tries, each at least
         ``MEDIA_GIVE_UP_INTERVAL`` seconds after the last (``pysaka.config``), all
-        answered with "does not exist" (404, 410) or refused for their URL. From then
-        on it is not queued again and no longer holds the member's cursor; only a
-        file given up for its URL is queued again, when the message comes back with
-        an acceptable one. The message itself stays archived,
+        answered with "does not exist" (404, 410) or refused for their URL or for a
+        redirect. From then on it is not queued again and no longer holds the
+        member's cursor; only a file whose own URL was refused is queued again, when
+        the message comes back with an acceptable one. The message itself stays archived,
         :meth:`scan_member_media` still lists the file as missing, and
         :meth:`reconcile_member_media` still tries it. A sync state that was deleted
         starts the count over.
