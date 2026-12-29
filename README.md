@@ -1,14 +1,21 @@
 # pysaka
 
 [![PyPI version](https://badge.fury.io/py/pysaka.svg)](https://badge.fury.io/py/pysaka)
+[![Python versions](https://img.shields.io/pypi/pyversions/pysaka.svg)](https://pypi.org/project/pysaka/)
+[![Build Status](https://github.com/xebjhm/pysaka/actions/workflows/test.yml/badge.svg)](https://github.com/xebjhm/pysaka/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-[![Build Status](https://github.com/xebjhm/pysaka/actions/workflows/test.yml/badge.svg)](https://github.com/xebjhm/pysaka/actions)
+Unofficial async Python client for the Nogizaka46, Sakurazaka46, Hinatazaka46 and Yodel message services, and for
+the three groups' official blogs.
+
+It signs in through a browser window, keeps the session alive, reads messages, and can keep a local backup up to
+date. Two programs are built on it: [SakaDesk](https://github.com/xebjhm/SakaDesk), a Windows app, and
+[saka-cli](https://github.com/xebjhm/saka-cli), a command-line backup tool.
 
 ## Disclaimer & Warnings
 
 > [!CAUTION]
-> **Use at your own risk.** accessing the API via unauthorized means may violate the Terms of Service of the respective platforms. This library is for educational purposes only.
+> **Use at your own risk.** Accessing the API via unauthorized means may violate the Terms of Service of the respective platforms. This library is for educational purposes only.
 
 ### 規約 / Terms of Service Ref.
 
@@ -28,18 +35,167 @@ Users must agree to the official Terms of Service of the respective platforms. T
 
 > (17) 自動化された手段（クローラおよび類似の技術を含む）を用いて本サービスにアクセスし、またはアクセスを試みる行為
 
-
-**Async Python client for Sakamichi Groups (Nogizaka46, Sakurazaka46, Hinatazaka46, Yodel) Message API.**
-
-pysaka provides a robust, type-hinted, and async interface to interact with the official Message apps for all supported groups. It handles authentication (via browser), token management, and data retrieval.
-
 ## Features
-- 🔐 **Browser Authentication**: Seamless interactive login via Playwright (compatible with MFA/SSO).
-- 🍪 **Auto-Refresh**: Automatically refreshes access tokens using captured cookies.
-- 🚀 **Async/Await**: Built on `aiohttp` for high-performance concurrent requests.
-- 📦 **Multi-Group**: Supports Nogizaka46, Sakurazaka46, Hinatazaka46, and Yodel out of the box.
-- 📝 **Blog Scraper**: Backup official blogs (HTML + images) for all three groups.
-- 🛠️ **Type Hinted**: Ships a PEP 561 `py.typed` marker so downstream `mypy`/`pyright` see the annotations. (A few internal modules — `blog.*`, `client`, `auth`, `logging` — still carry mypy overrides; see `pyproject.toml`.)
+
+- **Browser sign-in** through Playwright. The user signs in on the service's own page.
+- **Token refresh**, including a silent refresh from a saved browser profile.
+- **Secure storage** of the sign-in in the operating system's keyring.
+- **Backup with `SyncManager`**: messages, media, sent letters and profile images in a folder. A later sync goes on
+  where the last one stopped and asks again for media that is missing.
+- **Rate limits**: optional pacing of timeline requests, and `RateLimitedError` when the service asks for a pause.
+- **Blog scrapers** for the three groups' official blogs. No sign-in needed.
+- **Failures are reported**: most calls raise an error when a request is refused or fails, instead of returning an
+  empty result. The [API reference](docs/API.md) says what each call does.
+- **Typed**: ships a PEP 561 `py.typed` marker.
+
+pysaka is in beta. Before 1.0, a minor version can contain breaking changes; the [changelog](CHANGELOG.md) marks them
+**Breaking** and says how to migrate. Pin a version range such as `pysaka>=0.5.0,<0.6`.
+
+## Installation
+
+Python 3.9 or later.
+
+```bash
+uv add pysaka
+```
+
+The sign-in needs a browser and a desktop session. Either use an installed Google Chrome or Edge by passing
+`channel="chrome"` or `channel="msedge"` to `BrowserAuth.login`, or install Playwright's Chromium once. pysaka looks
+for it inside the Playwright package, so set the variable for the install too:
+
+```bash
+PLAYWRIGHT_BROWSERS_PATH=0 uv run playwright install chromium
+```
+
+On a server or in CI without a secure keyring, add the optional extra for the plaintext credential fallback. It
+stores the sign-in unencrypted:
+
+```bash
+uv add "pysaka[headless]"
+# then set PYSAKA_ALLOW_PLAINTEXT_KEYRING=1 to actually allow it
+```
+
+## Quick Start
+
+### 1. Sign in
+
+`BrowserAuth.login` opens a browser window and waits for the user to sign in. Store the result, so that it is
+needed only once.
+
+```python
+import asyncio
+
+from pysaka import BrowserAuth, Group, get_auth_dir
+from pysaka.credentials import get_token_manager
+
+
+async def sign_in(group: Group) -> bool:
+    creds = await BrowserAuth.login(
+        group,
+        channel="chrome",
+        user_data_dir=str(get_auth_dir() / group.value),  # lets a later refresh reuse this session
+    )
+    if creds is None:
+        return False
+    get_token_manager().save_session(
+        group.value, creds["access_token"], creds["refresh_token"], creds["cookies"]
+    )
+    return True
+
+
+asyncio.run(sign_in(Group.NOGIZAKA46))
+```
+
+### 2. Read data
+
+```python
+import asyncio
+
+import aiohttp
+
+from pysaka import Client, Group, get_auth_dir
+
+
+async def main() -> None:
+    group = Group.NOGIZAKA46
+    client = Client(group, use_token_storage=True, auth_dir=get_auth_dir() / group.value)
+
+    async with aiohttp.ClientSession() as session:
+        await client.refresh_if_needed(session)
+
+        for room in await client.get_groups(session):  # the rooms you subscribe to
+            print(room["id"], room["name"])
+
+
+asyncio.run(main())
+```
+
+### 3. Keep a backup
+
+`SyncManager` writes one folder per member with `messages.json` and the media files.
+
+```python
+import asyncio
+from pathlib import Path
+
+import aiohttp
+
+from pysaka import Client, Group, SyncManager, get_auth_dir
+
+
+async def backup(output_dir: Path) -> None:
+    group = Group.NOGIZAKA46
+    client = Client(
+        group,
+        use_token_storage=True,
+        auth_dir=get_auth_dir() / group.value,
+        timeline_min_interval=1.0,  # seconds between timeline requests; choose your own pace
+    )
+    manager = SyncManager(client, output_dir)
+
+    async with aiohttp.ClientSession() as session:
+        media_queue: list = []
+        for room in await client.get_groups(session):
+            if room.get("state") == "closed":  # a closed room has no timeline any more
+                continue
+            for member in await client.get_members(session, room["id"]):
+                await manager.sync_member(session, room, member, media_queue)
+
+        found = await manager.process_media_queue(session, media_queue)
+        for member_dir, metadata in found.items():
+            await manager.update_message_metadata(member_dir / "messages.json", metadata)
+
+
+asyncio.run(backup(Path("backup")))
+```
+
+Stop when a call raises `RateLimitedError`, and run the backup again later; it continues from what was saved.
+
+### 4. Read blogs (no sign-in)
+
+```python
+import asyncio
+
+import aiohttp
+
+from pysaka import Group
+from pysaka.blog import get_scraper
+
+
+async def main() -> None:
+    async with aiohttp.ClientSession() as session:
+        scraper = get_scraper(Group.HINATAZAKA46, session)
+        members = await scraper.get_members()  # {member_id: name}
+        member_id = next(iter(members))
+
+        async for post in scraper.get_blogs(member_id):
+            print(post.published_at, post.title)
+
+
+asyncio.run(main())
+```
+
+More examples are in [`examples/`](examples).
 
 ## Configuration
 
@@ -52,143 +208,18 @@ variables:
 | `PYSAKA_ALLOW_PLAINTEXT_KEYRING` | Truthy (`1`/`true`/`yes`/`on`) opts in to the insecure `keyrings.alt` plaintext fallback when no secure OS keyring backend is available (headless/CI/container). Off by default — without it, `TokenManager` raises `NoSecureKeyringError` on such hosts. Requires the `[headless]` extra. |
 | `PYSAKA_BROWSER_CHANNEL` | System browser channel (e.g. `chrome`, `msedge`) used by `BrowserAuth.refresh_token_headless`. When set, the silent token refresh drives the installed browser and never downloads Chromium at runtime (avoids a console window in packaged GUI apps). |
 
-## Installation
-
-Recommended install via `uv`:
-```bash
-uv add pysaka
-```
-
-On a headless/server/CI host with no secure keyring, add the optional extra to
-enable the opt-in plaintext credential fallback:
-```bash
-uv add "pysaka[headless]"
-# then set PYSAKA_ALLOW_PLAINTEXT_KEYRING=1 to actually allow it
-```
-
-For development:
-```bash
-git clone https://github.com/xebjhm/pysaka.git
-cd pysaka
-uv sync
-```
-
-## Quick Start
-
-### 1. Authentication
-Use `BrowserAuth` to log in interactively. This launches a browser window for you to enter credentials.
-
-```python
-import asyncio
-from pysaka import BrowserAuth, Group
-
-async def login():
-    creds = await BrowserAuth.login(Group.NOGIZAKA46)
-    print(creds['access_token'])
-
-asyncio.run(login())
-```
-
-### 2. Fetching Data
-Initialize the `Client` with your credentials.
-
-```python
-import asyncio
-import aiohttp
-from pysaka import Client, Group
-
-async def main():
-    # ... assume creds obtained via BrowserAuth ...
-    token = "YOUR_ACCESS_TOKEN"
-
-    async with aiohttp.ClientSession() as session:
-        client = Client(Group.NOGIZAKA46, access_token=token)
-
-        # Get Profile
-        profile = await client.get_profile(session)
-        print(f"Hello, {profile['nickname']}!")
-
-        # Get Groups (Members)
-        groups = await client.get_groups(session)
-        for g in groups:
-            print(f"{g['name']} (ID: {g['id']})")
-
-asyncio.run(main())
-```
-
-### 3. Blog Scraping (No Auth Required)
-Scrape official blogs for any group without authentication.
-
-```python
-import asyncio
-import aiohttp
-from pysaka.blog import NogizakaBlogScraper, HinatazakaBlogScraper, SakurazakaBlogScraper
-
-async def scrape_blogs():
-    async with aiohttp.ClientSession() as session:
-        scraper = NogizakaBlogScraper(session)
-
-        # Get all active members
-        members = await scraper.get_members()
-        print(f"Found {len(members)} members")
-
-        # Get blogs for a specific member
-        async for blog in scraper.get_blogs(member_id="some_member_code"):
-            print(f"{blog.title} - {blog.published_at}")
-
-asyncio.run(scrape_blogs())
-```
-
 ## API Reference
 
-### `Client`
-The main entry point.
+[docs/API.md](docs/API.md) describes every class, method and error in detail. The main parts are:
 
-- `__init__(group, access_token, ...)`: Initialize client.
-- `get_profile(session)`: Get current user profile.
-- `get_groups(session)`: List subscribed members/groups.
-- `get_messages(session, group_id, ...)`: Fetch messages timeline.
-- `get_news(session)`: Fetch official announcements.
-- `get_tags(session)`: Fetch tags.
-- `get_fc_contents(session)`: Fetch Fan Club content.
-- `get_organizations(session)`: Fetch organizations.
-- `get_products(session, product_type)`: Fetch products (subscriptions).
-- `post_json(session, endpoint, data)`: Perform JSON POST requests.
-- `delete_json(session, endpoint)`: Perform DELETE requests.
-- `download_file(session, url, filepath)`: Download a file to local filesystem.
-- `get_member(session, member_id)`: Fetch one member's public profile (works for members no longer in a room's list).
-- `get_account(session)`: Fetch user account information.
-- `get_letters(session, group_id)`: Fetch user's sent letters/cards.
-- `get_past_messages(session, group_id, *, strict=False)`: Fetch historical messages. With `strict=True` it returns `None` when the server answered 404 or the response has no `messages` list, instead of `[]`. A refused request, a server error or a network error raises `ApiError` either way.
-- `get_subscription_streak(session, group_id)`: Fetch consecutive subscription days.
-- `add_favorite(session, message_id)`: Add a message to favorites.
-- `remove_favorite(session, message_id)`: Remove a message from favorites.
-- `refresh_if_needed(session)`: Lazy token refresh if expiring soon.
-
-### Credential Management
-
-- `get_token_manager()`: Get the singleton `TokenManager` instance for secure credential storage.
-- `TokenManager.save_session(group, access_token, ...)`: Save session credentials to system keyring.
-- `TokenManager.load_session(group)`: Load stored session credentials.
-- `TokenManager.delete_session(group)`: Remove stored credentials.
-- `TokenManager.load_session_strict(group)` / `delete_session_strict(group)`: The same, but a store that cannot be read or refuses the delete raises `CredentialStoreError` instead of looking like "no session".
-
-### `BrowserAuth`
-Helper for OAuth2 flow.
-
-- `login(group, headless=False, ...)`: Perform login and capture tokens.
-
-### Blog Scrapers
-Public blog scrapers (no authentication required).
-
-- `NogizakaBlogScraper(session)`: Nogizaka46 official blog.
-- `SakurazakaBlogScraper(session)`: Sakurazaka46 official blog.
-- `HinatazakaBlogScraper(session)`: Hinatazaka46 official blog.
-
-Each scraper provides:
-- `get_members()`: Get dict of member_id -> member_name.
-- `get_blogs(member_id, since_date=None, *, skipped=None)`: AsyncIterator of BlogEntry objects; posts left out are appended to the list `skipped`.
-- `get_blog_detail(blog_id, member_id=None)`: Fetch single blog by ID.
+| Part | What it is for |
+|------|----------------|
+| `BrowserAuth` | Interactive sign-in (`login`) and silent refresh (`refresh_token_headless`) |
+| `TokenManager`, `get_token_manager()` | Sign-ins in the system keyring (`pysaka.credentials`) |
+| `Client` | Requests to a message service: rooms, members, messages, letters, favorites, profile, news, files |
+| `SyncManager` | A local backup: messages, media, letters, profile images, checks for missing media |
+| `NogizakaBlogScraper`, `SakurazakaBlogScraper`, `HinatazakaBlogScraper`, `get_scraper()` | Official blogs (`pysaka.blog`) |
+| `configure_logging()` | Optional `structlog` setup for your program |
 
 ### Exceptions
 
@@ -198,13 +229,23 @@ Each scraper provides:
 - `RateLimitedError`: HTTP 429 from the API; a subclass of `ApiError` with `retry_after` (seconds, or `None`).
 - `SessionExpiredError`: Session invalidated server-side (e.g., logged in from another device).
 - `RefreshFailedError`: The token refresh was refused or failed on every available path; log in again.
+- `NoSecureKeyringError`: This computer has no secure keyring and the plaintext fallback is not allowed (`pysaka.credentials`).
 - `BlogListError`: A blog or member list could not be read to its end (`reason`: refused, unreadable or network); a subclass of `ApiError`.
 - `BlogDetailError`: The page of one post could not be read; a subclass of `ValueError`.
 - `CredentialStoreError`: A strict credential call could not read or change the store.
 - `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410); a plain `Exception`, not a `SakaError`.
 
 ## Contributing
+
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
+```bash
+git clone https://github.com/xebjhm/pysaka.git
+cd pysaka
+uv sync
+uv run pytest
+```
+
 ## License
-MIT
+
+MIT, see [LICENSE](LICENSE).
