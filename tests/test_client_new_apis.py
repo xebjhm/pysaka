@@ -57,7 +57,7 @@ class TestPostJson:
 
     @pytest.mark.asyncio
     async def test_post_json_401_refresh_fails(self, client):
-        """Test POST returns None when token refresh fails."""
+        """A 401 that no refresh could fix raises."""
         mock_response = MagicMock()
         mock_response.status = 401
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
@@ -68,8 +68,9 @@ class TestPostJson:
 
         with patch.object(client, "refresh_access_token", new_callable=AsyncMock) as mock_refresh:
             mock_refresh.return_value = False
-            result = await client.post_json(mock_session, "/test/endpoint")
-            assert result is None
+            with pytest.raises(ApiError) as exc_info:
+                await client.post_json(mock_session, "/test/endpoint")
+            assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
     async def test_post_json_server_error(self, client):
@@ -87,8 +88,8 @@ class TestPostJson:
         assert "500" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_post_json_unexpected_status(self, client):
-        """Test POST returns None on unexpected status codes."""
+    async def test_post_json_refused_request_raises(self, client):
+        """A refused POST raises instead of returning None."""
         mock_response = MagicMock()
         mock_response.status = 403
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
@@ -97,8 +98,9 @@ class TestPostJson:
         mock_session = MagicMock()
         mock_session.post = MagicMock(return_value=mock_response)
 
-        result = await client.post_json(mock_session, "/test/endpoint")
-        assert result is None
+        with pytest.raises(ApiError) as exc_info:
+            await client.post_json(mock_session, "/test/endpoint")
+        assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_post_json_network_error(self, client):
@@ -169,7 +171,7 @@ class TestDeleteJson:
 
     @pytest.mark.asyncio
     async def test_delete_json_401_refresh_fails(self, client):
-        """Test DELETE returns False when token refresh fails."""
+        """A 401 that no refresh could fix raises."""
         mock_response = MagicMock()
         mock_response.status = 401
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
@@ -180,12 +182,13 @@ class TestDeleteJson:
 
         with patch.object(client, "refresh_access_token", new_callable=AsyncMock) as mock_refresh:
             mock_refresh.return_value = False
-            result = await client.delete_json(mock_session, "/test/endpoint")
-            assert result is False
+            with pytest.raises(ApiError) as exc_info:
+                await client.delete_json(mock_session, "/test/endpoint")
+            assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_delete_json_other_status(self, client):
-        """Test DELETE returns False on other status codes."""
+    async def test_delete_json_not_found(self, client):
+        """DELETE returns False when there is nothing to delete (404)."""
         mock_response = MagicMock()
         mock_response.status = 404
         mock_response.__aenter__ = AsyncMock(return_value=mock_response)
@@ -198,13 +201,13 @@ class TestDeleteJson:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_delete_json_exception(self, client):
-        """Test DELETE returns False on exception."""
+    async def test_delete_json_exception_raises_api_error(self, client):
+        """An unexpected exception surfaces as ApiError."""
         mock_session = MagicMock()
         mock_session.delete = MagicMock(side_effect=Exception("Connection error"))
 
-        result = await client.delete_json(mock_session, "/test/endpoint")
-        assert result is False
+        with pytest.raises(ApiError):
+            await client.delete_json(mock_session, "/test/endpoint")
 
 
 class TestGetLetters:

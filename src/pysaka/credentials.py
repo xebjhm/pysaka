@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import platform
+import threading
 import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -35,6 +36,22 @@ def _service_for(group: str) -> str:
 # Set to "1"/"true"/"yes"/"on" to allow it when no secure backend is available.
 PLAINTEXT_FALLBACK_ENV = "PYSAKA_ALLOW_PLAINTEXT_KEYRING"
 
+# Consecutive failed tests of the default keyring backend in this process (the
+# probe in KeyringStore.__init__). A failed probe adds one, a successful one sets
+# it back to zero. A caller may retry for as long as the OS store is out, so three
+# lines are loud only for the first failure of a run and at debug, with the same
+# text, for the repeats: "Default keyring backend seems broken" (warning), "No
+# secure keyring backend available" (error) and TokenManager's "Keyring
+# initialization failed: no secure backend available" (error). The lines of the
+# opt-in plaintext fallback itself (switched, not found, also failed) are logged at
+# their own level every time. The first success after a run logs
+# "saka.cred.keyring_available_again" with the length of the run. The test of the
+# plaintext fallback itself is not counted, but once that fallback is installed it
+# is the default backend, so the next successful probe ends the run like any other.
+# Guarded by _failed_probes_lock.
+_failed_probes = 0
+_failed_probes_lock = threading.Lock()
+
 
 class NoSecureKeyringError(SakaError):
     """
@@ -48,12 +65,69 @@ class NoSecureKeyringError(SakaError):
     flag or the ``PYSAKA_ALLOW_PLAINTEXT_KEYRING`` environment variable.
     """
 
-    pass
+    # False when the failed backend test behind this error was a repeat in a run of
+    # failures (see _failed_probes): TokenManager then logs its line at debug.
+    _first_in_run = True
+
+
+class CredentialStoreError(SakaError):
+    """
+    Raised by the strict calls when the credential store did not do what was asked,
+    so the caller must not conclude that a credential is absent or gone.
+
+    Carries no credential data and no text of the store's own error, only its type.
+
+    Attributes:
+        reason: ``"unavailable"`` (the store could not be asked), ``"unreadable"`` (there
+            is an entry, but its content is damaged) or ``"not_deleted"`` (the entry is
+            still there after the delete).
+        error_type: Type name of the underlying error, or None.
+    """
+
+    def __init__(self, reason: str, error_type: Optional[str] = None):
+        super().__init__(f"Credential store: {reason}" + (f" ({error_type})" if error_type else ""))
+        self.reason = reason
+        self.error_type = error_type
 
 
 def _plaintext_fallback_env_enabled() -> bool:
     """Return True if the plaintext fallback env var opts in to the fallback."""
     return os.getenv(PLAINTEXT_FALLBACK_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _count_failed_probe() -> bool:
+    """Count one failed backend test; return True if it is the first of a run."""
+    global _failed_probes
+    with _failed_probes_lock:
+        _failed_probes += 1
+        return _failed_probes == 1
+
+
+def _reset_failed_probes() -> int:
+    """Set the count of failed backend tests to zero; return the count before that."""
+    global _failed_probes
+    with _failed_probes_lock:
+        failed_attempts = _failed_probes
+        _failed_probes = 0
+        return failed_attempts
+
+
+def _refusal(first_in_run: bool) -> NoSecureKeyringError:
+    """Build the error for a failed backend test without the plaintext opt-in.
+
+    Built here so that no local of ``KeyringStore.__init__`` holds the raised error:
+    that would be a reference cycle (frame, error, traceback) on every failed retry.
+    """
+    error = NoSecureKeyringError(
+        "No secure keyring backend is available (headless/CI/container "
+        "or locked Secret Service). Refusing to store credentials in "
+        "plaintext. To opt in to the insecure plaintext fallback "
+        "(base64+zlib obfuscation, NOT encryption), pass "
+        "allow_plaintext_fallback=True or set the environment variable "
+        f"{PLAINTEXT_FALLBACK_ENV}=1."
+    )
+    error._first_in_run = first_in_run
+    return error
 
 
 def _compress_data(data: str) -> str:
@@ -124,6 +198,27 @@ class CredentialStore(ABC):
     def delete(self, group: str) -> None:
         pass
 
+    def load_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """Like ``load``, but None only when there is no entry.
+
+        Raises:
+            CredentialStoreError: If the store or the entry could not be read.
+        """
+        raise NotImplementedError
+
+    def delete_strict(self, group: str) -> bool:
+        """Like ``delete``, but the entry is known to be gone afterwards.
+
+        Returns:
+            True when the store accepted a delete and the entry is gone when read back.
+            False when no entry was found, or when it is gone although the store reported
+            the delete as failed. Nothing is stored afterwards in either case.
+
+        Raises:
+            CredentialStoreError: If the entry is still there or the store could not be asked.
+        """
+        raise NotImplementedError
+
 
 class KeyringStore(CredentialStore):
     # Class default so instances built via __new__ (e.g. in tests that inject a
@@ -133,6 +228,13 @@ class KeyringStore(CredentialStore):
 
     def __init__(self, allow_plaintext_fallback: bool = False):
         """
+        Tests the default keyring backend with a write and a delete. The first failure
+        in a row logs "Default keyring backend seems broken" as a warning and, when the
+        fallback is not allowed, "No secure keyring backend available" as an error;
+        repeats log these two lines at debug. The fallback's own lines are logged at
+        their own level every time. A success after failures logs
+        ``saka.cred.keyring_available_again`` (info) with ``failed_attempts``.
+
         Args:
             allow_plaintext_fallback: If True (or the ``PYSAKA_ALLOW_PLAINTEXT_KEYRING``
                 environment variable is set), fall back to the insecure
@@ -157,23 +259,19 @@ class KeyringStore(CredentialStore):
                 keyring.set_password("pysaka_probe", "probe", "ok")
                 keyring.delete_password("pysaka_probe", "probe")
             except Exception as e:
-                logger.warning(f"Default keyring backend seems broken (headless?): {e}")
+                first_in_run = _count_failed_probe()
+                log_broken = logger.warning if first_in_run else logger.debug
+                log_broken(f"Default keyring backend seems broken (headless?): {e}")
 
                 if not allow_plaintext:
                     # Do NOT silently downgrade to plaintext on disk. Refuse to
                     # persist unless the caller opts in explicitly (PY-I7/SEC-3).
-                    logger.error(
+                    log_refused = logger.error if first_in_run else logger.debug
+                    log_refused(
                         "No secure keyring backend available and plaintext fallback "
                         "is not allowed. Credentials will not be written in plaintext."
                     )
-                    raise NoSecureKeyringError(
-                        "No secure keyring backend is available (headless/CI/container "
-                        "or locked Secret Service). Refusing to store credentials in "
-                        "plaintext. To opt in to the insecure plaintext fallback "
-                        "(base64+zlib obfuscation, NOT encryption), pass "
-                        "allow_plaintext_fallback=True or set the environment variable "
-                        f"{PLAINTEXT_FALLBACK_ENV}=1."
-                    ) from e
+                    raise _refusal(first_in_run) from e
 
                 # Opt-in plaintext fallback
                 try:
@@ -202,6 +300,10 @@ class KeyringStore(CredentialStore):
                 except Exception as fallback_error:
                     logger.error(f"Fallback backend also failed: {fallback_error}")
                     raise e from None
+            else:
+                failed_attempts = _reset_failed_probes()
+                if failed_attempts:
+                    logger.info("saka.cred.keyring_available_again", failed_attempts=failed_attempts)
 
             self._keyring = keyring
         except ImportError:
@@ -259,6 +361,41 @@ class KeyringStore(CredentialStore):
             logger.warning("saka.cred.load_failed", group=group, error=str(e))
         return None
 
+    def load_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """See :meth:`CredentialStore.load_strict`. Reads the old shared-service
+        entry too, but leaves its migration to :meth:`load`."""
+        for service, username in self._entries(group):
+            data = self._read_entry(service, username, group)
+            if data is not None:
+                break
+        else:
+            return None
+        error_type: Optional[str] = None
+        try:
+            content = json.loads(_decompress_data(data))
+            if isinstance(content, dict):
+                return content
+        except Exception as e:
+            error_type = type(e).__name__
+        # Raised outside the handler: a JSON error holds the whole entry, tokens included.
+        logger.warning("saka.cred.strict_load_failed", group=group, reason="unreadable", error_type=error_type)
+        raise CredentialStoreError("unreadable", error_type)
+
+    @staticmethod
+    def _entries(group: str) -> tuple[tuple[str, str], tuple[str, str]]:
+        """Where a credential can be: its own service, then the old shared one."""
+        return (_service_for(group), _ENTRY_USERNAME), (SERVICE_NAME, group)
+
+    def _read_entry(self, service: str, username: str, group: str) -> Optional[str]:
+        """One raw entry, None when absent; raises CredentialStoreError when the store fails."""
+        try:
+            data: Optional[str] = self._keyring.get_password(service, username)
+            return data
+        except Exception as e:
+            error_type = type(e).__name__
+        logger.warning("saka.cred.strict_read_failed", group=group, reason="unavailable", error_type=error_type)
+        raise CredentialStoreError("unavailable", error_type)
+
     def _migrate_legacy(self, group: str) -> Optional[str]:
         """Read a credential written under the old shared-service layout
         (service=SERVICE_NAME, username=group) and move it to its own service."""
@@ -296,6 +433,43 @@ class KeyringStore(CredentialStore):
             except Exception as e:
                 logger.debug("Keyring delete failed (may not exist)", service=service, group=group, error=str(e))
 
+        self._delete_plaintext_residue(group)
+
+    def delete_strict(self, group: str) -> bool:
+        """See :meth:`CredentialStore.delete_strict`. Covers the old shared-service
+        entry; residue in ``keyrings.alt`` is removed as in :meth:`delete`, unchecked."""
+        deleted = False
+        failure: Optional[CredentialStoreError] = None
+        for service, username in self._entries(group):
+            try:
+                if self._read_entry(service, username, group) is None:
+                    continue
+            except CredentialStoreError:
+                pass  # unknown: still try to delete; the read below decides
+            error_type: Optional[str] = None
+            try:
+                self._keyring.delete_password(service, username)
+            except Exception as e:
+                error_type = type(e).__name__
+            try:
+                # Backends raise the same error for "absent" and "refused": only reading back tells.
+                if self._read_entry(service, username, group) is None:
+                    deleted = deleted or error_type is None
+                    continue
+                failure = CredentialStoreError("not_deleted", error_type)
+            except CredentialStoreError as e:
+                failure = e
+        self._delete_plaintext_residue(group)
+        if failure is not None:
+            logger.warning(
+                "saka.cred.strict_delete_failed", group=group, reason=failure.reason, error_type=failure.error_type
+            )
+            raise failure
+        logger.debug("Credential known to be gone", group=group, deleted=deleted)
+        return deleted
+
+    @staticmethod
+    def _delete_plaintext_residue(group: str) -> None:
         # Explicitly clean up keyrings.alt (Plaintext) residue for both layouts.
         # This handles cases where a user switched between Headless/GUI environments.
         try:
@@ -321,13 +495,20 @@ class TokenManager:
     """
 
     def __init__(self, allow_plaintext_fallback: bool = False):
+        """
+        Args:
+            allow_plaintext_fallback: Passed to :class:`KeyringStore`. When that refuses
+                with :class:`NoSecureKeyringError`, the error is logged at error level for
+                the first failed backend test in a row and at debug for the repeats.
+        """
         try:
             self.store = KeyringStore(allow_plaintext_fallback=allow_plaintext_fallback)
             logger.debug("Using KeyringStore")
-        except NoSecureKeyringError:
+        except NoSecureKeyringError as e:
             # Preserve the clear opt-in guidance instead of wrapping it in a
             # generic message (PY-I7/SEC-3).
-            logger.error("Keyring initialization failed: no secure backend available")
+            log_failed = logger.error if e._first_in_run else logger.debug
+            log_failed("Keyring initialization failed: no secure backend available")
             raise
         except Exception as e:
             logger.error(f"Keyring initialization failed: {e}")
@@ -360,6 +541,29 @@ class TokenManager:
     def delete_session(self, group: str) -> None:
         self.store.delete(group)
         logger.info("Session deleted", group=group)
+
+    def load_session_strict(self, group: str) -> Optional[dict[str, Any]]:
+        """Like :meth:`load_session`, but None only when no session is stored.
+
+        Raises:
+            CredentialStoreError: If the store or the stored session could not be read.
+        """
+        return self.store.load_strict(group)
+
+    def delete_session_strict(self, group: str) -> bool:
+        """Like :meth:`delete_session`, but the session is known to be gone afterwards.
+
+        Returns:
+            True when the store accepted a delete and the session is gone when read back.
+            False when no session was found, or when it is gone although the store reported
+            the delete as failed. Nothing is stored afterwards in either case.
+
+        Raises:
+            CredentialStoreError: If the session is still stored or the store could not be asked.
+        """
+        deleted = self.store.delete_strict(group)
+        logger.info("Session deleted", group=group, existed=deleted)
+        return deleted
 
 
 # Singleton instance

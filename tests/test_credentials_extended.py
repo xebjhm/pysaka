@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from structlog.testing import capture_logs
 
 # Import keyrings.alt for real so `keyrings.alt` resolves as a module attribute
 # for the delete/cleanup path (KeyringStore.delete does `import keyrings.alt.file`
@@ -25,6 +26,12 @@ from pysaka.credentials import (
     is_windows,
 )
 from pysaka.exceptions import SakaError
+
+
+@pytest.fixture(autouse=True)
+def no_failed_probes_from_other_tests(monkeypatch):
+    """The count of failed keyring probes is process-wide; each test starts at zero."""
+    monkeypatch.setattr("pysaka.credentials._failed_probes", 0)
 
 
 class TestCompressionFunctions:
@@ -399,3 +406,130 @@ class TestTokenManager:
             tm.delete_session("group1")
 
             mock_store.delete.assert_called_once_with("group1")
+
+
+BROKEN = "Default keyring backend seems broken"
+REFUSED = "No secure keyring backend available"
+INIT_FAILED = "Keyring initialization failed: no secure backend available"
+AVAILABLE_AGAIN = "saka.cred.keyring_available_again"
+
+
+def _levels(logs, text):
+    """Levels of the captured lines whose event starts with ``text``."""
+    return [entry["log_level"] for entry in logs if entry["event"].startswith(text)]
+
+
+def _fail(factory):
+    """Call ``factory`` with a broken keyring backend; return the captured log lines."""
+    with (
+        patch("keyring.set_password", side_effect=Exception("Default keyring broken")),
+        patch("keyring.delete_password"),
+        capture_logs() as logs,
+        pytest.raises(NoSecureKeyringError),
+    ):
+        factory()
+    return logs
+
+
+def _succeed(factory):
+    """Call ``factory`` with a working keyring backend; return the captured log lines."""
+    with patch("keyring.set_password"), patch("keyring.delete_password"), capture_logs() as logs:
+        factory()
+    return logs
+
+
+class TestRepeatedKeyringFailureLogs:
+    """Only the first failed backend test in a row is logged loudly."""
+
+    @pytest.fixture(autouse=True)
+    def no_plaintext_opt_in(self, monkeypatch):
+        monkeypatch.delenv(PLAINTEXT_FALLBACK_ENV, raising=False)
+
+    def test_first_failure_is_loud_and_repeats_are_debug(self):
+        first = _fail(KeyringStore)
+        assert _levels(first, BROKEN) == ["warning"]
+        assert _levels(first, REFUSED) == ["error"]
+
+        for _ in range(2):
+            repeat = _fail(KeyringStore)
+            assert [entry["event"] for entry in repeat] == [entry["event"] for entry in first]
+            assert {entry["log_level"] for entry in repeat} == {"debug"}
+
+    def test_success_after_failures_logs_the_count_and_ends_the_run(self):
+        for _ in range(3):
+            _fail(KeyringStore)
+
+        recovered = _succeed(KeyringStore)
+        assert recovered == [{"event": AVAILABLE_AGAIN, "failed_attempts": 3, "log_level": "info"}]
+        # Said once: the next success has no failures before it.
+        assert _succeed(KeyringStore) == []
+
+        loud_again = _fail(KeyringStore)
+        assert _levels(loud_again, BROKEN) == ["warning"]
+        assert _levels(loud_again, REFUSED) == ["error"]
+
+    def test_success_without_failures_logs_nothing(self):
+        assert _succeed(KeyringStore) == []
+
+    def test_failed_probe_delete_counts_as_a_failure(self):
+        with (
+            patch("keyring.set_password"),
+            patch("keyring.delete_password", side_effect=Exception("Default keyring broken")),
+            pytest.raises(NoSecureKeyringError),
+        ):
+            KeyringStore()
+
+        assert _levels(_fail(KeyringStore), BROKEN) == ["debug"]
+
+    def test_token_manager_follows_the_same_rule(self):
+        assert _levels(_fail(TokenManager), INIT_FAILED) == ["error"]
+
+        repeat = _fail(TokenManager)
+        assert _levels(repeat, INIT_FAILED) == ["debug"]
+        assert {entry["log_level"] for entry in repeat} == {"debug"}
+
+        assert _levels(_succeed(TokenManager), AVAILABLE_AGAIN) == ["info"]
+        assert _levels(_fail(TokenManager), INIT_FAILED) == ["error"]
+
+    def test_plaintext_fallback_keeps_its_own_line_loud(self):
+        """With the opt-in, only the "seems broken" line is quieter for a repeat."""
+        _fail(KeyringStore)
+        calls = {"set": 0}
+
+        def mock_set(service, key, val):
+            calls["set"] += 1
+            if calls["set"] == 1:
+                raise Exception("Default keyring broken")
+
+        mock_plaintext = MagicMock()
+        mock_plaintext.file_path = None  # skip permission tightening in test
+
+        with (
+            patch("keyring.set_password", side_effect=mock_set),
+            patch("keyring.delete_password"),
+            patch("keyring.set_keyring"),
+            patch.dict("sys.modules", {"keyrings.alt.file": MagicMock(PlaintextKeyring=lambda: mock_plaintext)}),
+            capture_logs() as logs,
+        ):
+            KeyringStore(allow_plaintext_fallback=True)
+
+        assert _levels(logs, BROKEN) == ["debug"]
+        assert _levels(logs, "Switched to insecure PlaintextKeyring") == ["warning"]
+        assert _levels(logs, AVAILABLE_AGAIN) == []
+
+    def test_failing_plaintext_fallback_stays_loud_on_a_repeat(self):
+        """With the opt-in and a fallback that fails too, its own error is logged every time."""
+        levels = []
+        for _ in range(2):
+            with (
+                patch("keyring.set_password", side_effect=Exception("Default keyring broken")),
+                patch("keyring.delete_password"),
+                patch("keyring.set_keyring"),
+                patch.dict("sys.modules", {"keyrings.alt.file": MagicMock()}),
+                capture_logs() as logs,
+                pytest.raises(Exception, match="Default keyring broken"),
+            ):
+                KeyringStore(allow_plaintext_fallback=True)
+            levels.append((_levels(logs, BROKEN), _levels(logs, "Fallback backend also failed")))
+
+        assert levels == [(["warning"], ["error"]), (["debug"], ["error"])]

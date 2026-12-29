@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, TypeVar
@@ -16,9 +17,10 @@ import structlog
 
 from . import profile_images, roster
 from .client import Client
+from .config import MEDIA_GIVE_UP_INTERVAL, MEDIA_GIVE_UP_TRIES
 from .exceptions import RefreshFailedError, SessionExpiredError
 from .media import get_audio_metadata, get_media_dimensions
-from .net_policy import as_int_id, is_contained
+from .net_policy import as_int_id, is_contained, media_url_refusal
 from .utils import (
     CANCELED_STATES,
     _normalized_type,
@@ -30,6 +32,12 @@ from .utils import (
 )
 
 logger = structlog.get_logger()
+
+# How many ``<name>.corrupt-<UTC>`` copies of one ``messages.json`` or ``sync_state.json``
+# are kept (see ``SyncManager._prune_corrupt_copies``).
+_MAX_CORRUPT_COPIES = 5
+# Reads of ``sync_state.json`` before it counts as unreadable (antivirus/indexer locks on Windows).
+_STATE_READ_ATTEMPTS = 3
 
 # Server states where the member withdrew the post, which legitimately strips its
 # media (confirmed via the live timeline probe). ANY OTHER non-"published" state is
@@ -124,6 +132,9 @@ class SyncManager:
         self.output_dir = output_dir
         self.state_file = output_dir / "sync_state.json"
         self.sync_state: dict[str, dict[str, Any]] = {}
+        # What went wrong with sync_state.json at the last load (see load_sync_state):
+        # None, "unreadable" (saves are refused) or "corrupt" (kept aside, started empty).
+        self.sync_state_problem: Optional[Literal["unreadable", "corrupt"]] = None
         # member id -> /members/{id} result for this manager's lifetime (None = unknown)
         self._member_cache: dict[int, Optional[dict[str, Any]]] = {}
         # sync_state key -> deferred completion waiting for finalize_deferred_media:
@@ -135,16 +146,57 @@ class SyncManager:
         self.load_sync_state()
 
     def load_sync_state(self) -> None:
-        """Load synchronization state from JSON file."""
-        if self.state_file.exists():
+        """Load synchronization state from JSON file.
+
+        A file that exists but gives no state is never lost to the next save, and
+        ``sync_state_problem`` says what happened (None after a good load or when
+        there is no file, i.e. opening it raised ``FileNotFoundError``):
+
+        - ``"corrupt"``: it is not a JSON object. It is renamed to
+          ``sync_state.json.corrupt-<UTC timestamp>`` and the state starts empty.
+        - ``"unreadable"``: reading it failed (any other ``OSError``, tried
+          ``_STATE_READ_ATTEMPTS`` times), or renaming a corrupt one did. The state
+          is empty in memory and :meth:`save_sync_state` refuses to write until a
+          later call of this method succeeds.
+        """
+        # No exists() check: it also answers False for e.g. a drive that is not ready,
+        # and the next save would then replace the stored cursors.
+        self.sync_state_problem = None
+        kept_as: Optional[str] = None
+        for attempt in range(1, _STATE_READ_ATTEMPTS + 1):
             try:
                 with open(self.state_file, encoding="utf-8") as f:
-                    self.sync_state = json.load(f)
-            except Exception as e:
-                logger.error(
-                    "Failed to load sync state", file=_short_path(self.state_file), error_type=type(e).__name__
-                )
-                self.sync_state = {}
+                    state = json.load(f)
+                if not isinstance(state, dict):
+                    raise ValueError("not_an_object")
+                self.sync_state = state
+                self.sync_state_problem = None  # an earlier attempt may have failed
+                return
+            except FileNotFoundError:
+                self.sync_state_problem = None
+                return
+            except ValueError as e:
+                error_type = type(e).__name__
+                try:
+                    kept_as = self._move_corrupt_aside(self.state_file).name
+                    self.sync_state_problem = "corrupt"
+                    self._prune_corrupt_copies(self.state_file)
+                except OSError:
+                    self.sync_state_problem = "unreadable"
+                break
+            except OSError as e:
+                error_type = type(e).__name__
+                self.sync_state_problem = "unreadable"
+                if attempt < _STATE_READ_ATTEMPTS:
+                    time.sleep(0.05 * attempt)
+        self.sync_state = {}
+        logger.error(
+            "Failed to load sync state",
+            file=_short_path(self.state_file),
+            error_type=error_type,
+            problem=self.sync_state_problem,
+            kept_as=kept_as,
+        )
 
     def save_sync_state(self) -> bool:
         """Save synchronization state to JSON file (atomic write).
@@ -153,9 +205,15 @@ class SyncManager:
         Windows file locking (antivirus, search indexer).
 
         Returns:
-            True when the file was written, False when the write failed (the
-            failure is logged; ``self.sync_state`` in memory is unchanged).
+            True when the file was written, False when the write failed or was
+            refused because the existing file could not be read
+            (``sync_state_problem`` is ``"unreadable"``: writing would replace
+            every stored cursor). Both are logged; ``self.sync_state`` in memory
+            is unchanged.
         """
+        if self.sync_state_problem == "unreadable":
+            logger.warning("Sync state not saved", file=_short_path(self.state_file), reason="unreadable_at_load")
+            return False
         return self._atomic_write_json(self.state_file, self.sync_state)
 
     @staticmethod
@@ -208,7 +266,9 @@ class SyncManager:
     def _move_corrupt_aside(path: Path) -> Path:
         """Rename ``path`` to ``<name>.corrupt-<UTC timestamp>`` and return the new path.
 
-        Caller must hold the file's lock. Raises ``OSError`` if the rename fails.
+        Caller must hold the file's lock (``sync_state.json`` has none: it is read and
+        written synchronously, see :meth:`_atomic_write_json`). Raises ``OSError`` if
+        the rename fails.
         """
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         aside = path.with_name(f"{path.name}.corrupt-{stamp}")
@@ -216,11 +276,26 @@ class SyncManager:
         return aside
 
     @staticmethod
+    def _prune_corrupt_copies(path: Path) -> None:
+        """Keep at most ``_MAX_CORRUPT_COPIES`` copies made by :meth:`_move_corrupt_aside`.
+
+        The oldest copy always stays (it holds what the first rebuild could not get
+        back), then the newest ones. A copy that cannot be deleted is logged and left.
+        """
+        copies = sorted(path.parent.glob(f"{path.name}.corrupt-*"))
+        for copy in copies[1 : -(_MAX_CORRUPT_COPIES - 1)]:
+            try:
+                copy.unlink()
+                logger.info("Old unreadable copy deleted", file=copy.name)
+            except OSError as e:
+                logger.warning("Old unreadable copy not deleted", file=copy.name, error_type=type(e).__name__)
+
+    @staticmethod
     def _locked_update(
         path: Path,
         mutate: Callable[[Optional[Any]], tuple[Optional[Any], T]],
         *,
-        on_corrupt: Literal["raise", "discard", "quarantine"] = "raise",
+        on_corrupt: Literal["raise", "discard", "quarantine", "keep_on_write"] = "raise",
     ) -> tuple[bool, T]:
         """Read-modify-write a JSON file under its process-wide lock.
 
@@ -238,7 +313,14 @@ class SyncManager:
         ``mutate`` and logs nothing (for callers that report the corrupt file
         themselves); ``"quarantine"`` renames it to
         ``<name>.corrupt-<UTC timestamp>`` (kept for inspection), logs a warning
-        with the file name and error type, and passes ``None`` to ``mutate``.
+        with the file name and error type, and passes ``None`` to ``mutate``;
+        ``"keep_on_write"`` passes ``None`` too, but renames the file the same way
+        only once ``mutate`` returned data to write, so it stays in place when
+        nothing replaces it. This mode also keeps a file that is valid JSON but not
+        an object (passed to ``mutate`` as parsed), puts the file back when the
+        write fails, limits the number of copies (:meth:`_prune_corrupt_copies`)
+        and logs the renamed file at info level only (for callers that report the
+        corrupt file themselves).
 
         Returns:
             ``(write_ok, result)``. ``write_ok`` is False only when a write was
@@ -269,7 +351,30 @@ class SyncManager:
             data, result = mutate(current)
             if data is None:
                 return True, result
+            if on_corrupt == "keep_on_write" and not isinstance(current, dict) and path.exists():
+                return SyncManager._replace_keeping_corrupt(path, data), result
             return SyncManager._atomic_write_json(path, data), result
+
+    @staticmethod
+    def _replace_keeping_corrupt(path: Path, data: Any) -> bool:
+        """Write ``data`` to ``path`` after renaming the unreadable file there aside.
+
+        Caller must hold the file's lock. Returns whether the write succeeded; if
+        not, the unreadable file is put back. Raises ``OSError``, with nothing
+        changed, when it cannot be renamed aside.
+        """
+        aside = SyncManager._move_corrupt_aside(path)
+        if SyncManager._atomic_write_json(path, data):
+            logger.info("Unreadable JSON file kept aside by the rebuild", file=path.name, kept_as=aside.name)
+            SyncManager._prune_corrupt_copies(path)
+            return True
+        try:
+            aside.replace(path)
+        except OSError as e:
+            logger.warning(
+                "Unreadable JSON file not put back", file=path.name, kept_as=aside.name, error_type=type(e).__name__
+            )
+        return False
 
     @staticmethod
     def update_message_fields_sync(messages_file: Path, message_id: int, fields: dict[str, Any]) -> bool:
@@ -376,6 +481,126 @@ class SyncManager:
         if state:
             return state.get("last_message_id")
         return None
+
+    def _unavailable_media(self, state_key: str) -> dict[str, dict[str, Any]]:
+        """Records of media that could not be fetched for good, by message id (as text).
+
+        Stored as ``sync_state["<gid>_<mid>"]["unavailable_media"]``; malformed records
+        are left out.
+        """
+        stored = (self.sync_state.get(state_key) or {}).get("unavailable_media")
+        if not isinstance(stored, dict):
+            return {}
+        return {k: v for k, v in stored.items() if as_int_id(k) is not None and isinstance(v, dict)}
+
+    def _given_up_ids(self, state_key: str, messages: list[dict[str, Any]]) -> set[int]:
+        """Ids of the messages whose media was given up.
+
+        Left out, so queued again: media given up because its URL was refused, when
+        ``messages`` now holds an acceptable URL for it.
+        """
+        given_up = {
+            int(k): str(v.get("reason")) for k, v in self._unavailable_media(state_key).items() if v.get("given_up_at")
+        }
+        for msg in messages if given_up else ():
+            msg_id = as_int_id(msg.get("id")) if isinstance(msg, dict) else None
+            reason = given_up.get(msg_id) if msg_id is not None else None
+            if msg_id is None or reason is None or reason.startswith(("http_", "redirect_")):
+                continue
+            if media_url_refusal(msg.get("file") or msg.get("thumbnail")) is None:
+                logger.info("Given up media has a new URL", state_key=state_key, message_id=msg_id)
+                del given_up[msg_id]
+        return set(given_up)
+
+    def _count_unavailable(self, item: dict[str, Any], path: Path, reason: str) -> bool:
+        """Count one failed try for a queue item; True when ``sync_state`` changed.
+
+        A try within ``MEDIA_GIVE_UP_INTERVAL`` of the last counted one is not
+        counted. The ``MEDIA_GIVE_UP_TRIES``-th one gives the file up. Another reason
+        after that (see :meth:`_given_up_ids`) starts a new count.
+        """
+        state_key, message_id = item["state_key"], item["message_id"]
+        entry = self.sync_state.get(state_key)
+        if not entry:  # the member's sync did not complete; nothing is held back yet
+            return False
+        records = self._unavailable_media(state_key)
+        previous = records.get(str(message_id)) or {}
+        if previous.get("given_up_at"):
+            if previous.get("reason") == reason:
+                return False
+            previous = {}
+        now = datetime.now(timezone.utc)
+        try:
+            last_try = datetime.fromisoformat(previous["last_try_at"])
+            tries = int(previous["tries"])
+            # abs(): a clock that was set back must not stop the count for good.
+            if abs((now - last_try).total_seconds()) < MEDIA_GIVE_UP_INTERVAL:
+                return False
+        except (KeyError, TypeError, ValueError):  # first try, or a damaged record
+            tries = 0
+        tries += 1
+        given_up = tries >= MEDIA_GIVE_UP_TRIES
+        records[str(message_id)] = {
+            "reason": reason,
+            "tries": tries,
+            "last_try_at": now.isoformat(),
+            "given_up_at": now.isoformat() if given_up else None,
+            "media_type": item.get("media_type"),
+            "timestamp": item.get("timestamp"),
+            "file": f"{path.parent.name}/{path.name}",
+        }
+        self.sync_state[state_key] = {**entry, "unavailable_media": records}
+        logger.warning(
+            "Media given up" if given_up else "Media unavailable",
+            state_key=state_key,
+            message_id=message_id,
+            reason=reason,
+            tries=tries,
+        )
+        return True
+
+    def _forget_unavailable(self, item: dict[str, Any]) -> bool:
+        """Drop the record of a queue item that was fetched after all; True when there was one."""
+        records = self._unavailable_media(item["state_key"])
+        if records.pop(str(item["message_id"]), None) is None:
+            return False
+        self.sync_state[item["state_key"]] = {**self.sync_state[item["state_key"]], "unavailable_media": records}
+        return True
+
+    def given_up_media(self) -> list[dict[str, Any]]:
+        """Media files of all rooms that sync stopped asking for, and that are still missing.
+
+        A file is given up after ``MEDIA_GIVE_UP_TRIES`` failed tries, each at least
+        ``MEDIA_GIVE_UP_INTERVAL`` seconds after the last (``pysaka.config``), all
+        answered with "does not exist" (404, 410) or refused for their URL. From then
+        on it is not queued again and no longer holds the member's cursor. The message
+        itself stays archived, :meth:`scan_member_media` still lists the file as
+        missing, and :meth:`reconcile_member_media` still tries it.
+
+        Blocking (looks at the disk). Returns one dict per file: ``group_id``,
+        ``member_id``, ``message_id``, ``media_type``, ``timestamp``, ``reason`` (see
+        :meth:`Client.take_unavailable_reason`), ``tries`` and ``given_up_at``.
+        """
+        result: list[dict[str, Any]] = []
+        for state_key in list(self.sync_state):
+            gid, _, mid = state_key.partition("_")
+            if as_int_id(gid) is None or as_int_id(mid) is None:
+                continue  # a room entry, see _room_state_key
+            for message_id, record in self._unavailable_media(state_key).items():
+                if not record.get("given_up_at"):
+                    continue
+                folders = (self.output_dir / "messages").glob(f"{gid} */{mid} *")
+                if any(media_file_is_present(folder / str(record.get("file"))) for folder in folders):
+                    continue  # repaired since
+                result.append(
+                    {
+                        "group_id": int(gid),
+                        "member_id": int(mid),
+                        "message_id": int(message_id),
+                        **{k: record.get(k) for k in ("media_type", "timestamp", "reason", "tries", "given_up_at")},
+                    }
+                )
+        return result
 
     @staticmethod
     def _room_state_key(group_id: int) -> str:
@@ -1210,7 +1435,7 @@ class SyncManager:
                 )
                 if len(page) < self._LETTER_PAGE:
                     # An empty page after a full one is impossible (updated_from is
-                    # inclusive), so it means the request failed and was swallowed.
+                    # inclusive), so it means the server answered 404.
                     complete = page_no == 0 or bool(page)
                     break
                 if not new_ids:
@@ -1671,9 +1896,9 @@ class SyncManager:
                 )
                 messages = await fetch_for_member(None, recovery=True)
                 # Fail closed: an empty full-history re-fetch is indistinguishable
-                # from a transient API failure (get_messages returns [] when the
-                # first page fails after its refresh retry — it cannot tell a
-                # genuinely-empty timeline from a hiccup). Writing here would
+                # from a passing one (get_messages without a cursor raises on every
+                # failure, but a room that has messages can also answer with an
+                # empty list for a moment). Writing here would
                 # overwrite a corrupt/short file with an EMPTY archive and advance
                 # the cursor — the exact truncation recovery exists to prevent. So
                 # skip the write and the cursor advance and retry next sync. Any
@@ -1698,9 +1923,16 @@ class SyncManager:
             # failed normalize must not drag the cursor back to an old date for good
             # (every later sync would re-read from there): room_archive_complete and
             # Verify & Fix cover those rows. Rows at/after the old cursor still clamp.
+            queued_before = len(media_queue)
             processed, earliest_failed_ts, earliest_pending_media_ts = self.prepare_messages(
-                messages, member_dir, media_queue, cursor_floor=last_ts if ignore_cursor else None
+                messages,
+                member_dir,
+                media_queue,
+                cursor_floor=last_ts if ignore_cursor else None,
+                given_up=self._given_up_ids(state_key, messages),
             )
+            for item in media_queue[queued_before:]:
+                item["state_key"] = state_key  # lets process_media_queue count failed tries
 
             member_block = {
                 "id": mid,
@@ -1754,7 +1986,7 @@ class SyncManager:
                 return export_data, (merged, new_msgs, initial)
 
             wrote, (merged, new_msgs, initial_sync) = await asyncio.to_thread(
-                self._locked_update, existing_file, mutate, on_corrupt="discard"
+                self._locked_update, existing_file, mutate, on_corrupt="keep_on_write"
             )
             if not wrote:
                 # The messages never hit disk — do NOT advance the cursor, or the next
@@ -1786,9 +2018,8 @@ class SyncManager:
             # Also hold the cursor behind any message whose media is still queued
             # (not yet confirmed on disk). If the media phase is interrupted, the
             # next timestamp-filtered sync re-fetches these messages and re-downloads.
-            # Note: A message whose media URL is permanently unavailable will keep
-            # re-pinning this cursor every sync; a give-up/attempt-cap is a possible
-            # future enhancement.
+            # Media that is unavailable for good stops doing so once it was given up
+            # (see given_up_media): prepare_messages no longer queues it.
             if earliest_pending_media_ts is not None and newest_ts is not None:
                 newest_ts = min(newest_ts, earliest_pending_media_ts)
             self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts)
@@ -1830,6 +2061,7 @@ class SyncManager:
         queue: list[dict[str, Any]],
         *,
         cursor_floor: Optional[str] = None,
+        given_up: Collection[int] = (),
     ) -> tuple[list[dict[str, Any]], Optional[str], Optional[str]]:
         """
         Normalize messages and queue media downloads.
@@ -1842,6 +2074,9 @@ class SyncManager:
                 after it count toward ``earliest_failed_ts`` and
                 ``earliest_pending_media_ts`` (older ones are still queued, and
                 logged when they fail). None (default): every message counts.
+            given_up: Ids of messages whose missing media is not queued any more (see
+                :meth:`given_up_media`); it does not count toward
+                ``earliest_pending_media_ts`` either. How many were left out is logged.
 
         Returns:
             A tuple ``(processed, earliest_failed_ts, earliest_pending_media_ts)``.
@@ -1868,6 +2103,7 @@ class SyncManager:
         below_floor_failed = 0
         refused_ids = 0
         refused_paths = 0
+        given_up_skipped = 0
         for msg in messages:
             # Ids name files: a row whose id cannot is dropped, not failed. Retrying
             # never fixes it, so it must not hold the cursor (security audit
@@ -1906,7 +2142,9 @@ class SyncManager:
                     media_present = media_file_is_present(filepath)
 
                     # Logic: If file doesn't exist or is zero-byte, queue it.
-                    if not media_present:
+                    if not media_present and msg_id in given_up:
+                        given_up_skipped += 1
+                    elif not media_present:
                         queue.append(
                             {
                                 "url": media_url,
@@ -1958,6 +2196,8 @@ class SyncManager:
             logger.warning("Messages refused", reason="bad_id", count=refused_ids)
         if refused_paths:
             logger.warning("Messages refused", reason="outside_member_dir", count=refused_paths)
+        if given_up_skipped:
+            logger.info("Media not queued: given up", member_dir=member_dir.name, count=given_up_skipped)
         if below_floor_pending or below_floor_failed:
             logger.debug(
                 "Old rows excluded from cursor clamp",
@@ -2188,6 +2428,11 @@ class SyncManager:
         downloaded (``item_callback(False)``); each reason gets one
         ``Media items refused`` warning with its ``count``.
 
+        For items that :meth:`sync_member` queued (they carry ``state_key``), a file
+        that does not exist on the server, or whose URL is refused, is counted in
+        ``sync_state``, which is saved once at the end; after enough tries it is given
+        up (see :meth:`given_up_media`). A later success drops the count.
+
         Returns:
             Dict mapping member_dir to {message_id: metadata_dict} for downloaded media.
             metadata_dict contains: width, height, media_duration, is_muted (as applicable).
@@ -2212,11 +2457,12 @@ class SyncManager:
         total = len(queue)
         completed = 0
         refused = {"bad_path": 0, "outside_output_dir": 0}
+        state_changed = False
         # Group metadata by member_dir for efficient batch updates
         metadata_by_dir: dict[Path, dict[int, dict[str, Any]]] = {}
 
         async def worker(item: dict[str, Any]) -> None:
-            nonlocal completed
+            nonlocal completed, state_changed
             raw_path = item.get("path")
             path = Path(raw_path) if isinstance(raw_path, str) else raw_path
             if not isinstance(path, Path) or not is_contained(path, self.output_dir, strict=True):
@@ -2225,6 +2471,13 @@ class SyncManager:
                     await _call_safely(item_callback, "item", False)
                 return
             res = await self.client.download_file(session, item["url"], path, item["timestamp"])
+            if item.get("state_key"):
+                if res:
+                    state_changed |= self._forget_unavailable(item)
+                else:
+                    reason = self.client.take_unavailable_reason(path)
+                    if isinstance(reason, str):
+                        state_changed |= self._count_unavailable(item, path, reason)
             if res:
                 media_type = item.get("media_type", "")
                 member_dir = item.get("member_dir")
@@ -2261,6 +2514,8 @@ class SyncManager:
         for reason, count in refused.items():
             if count:
                 logger.warning("Media items refused", reason=reason, count=count)
+        if state_changed:
+            self.save_sync_state()  # logs its own failure; the tries are then counted again
         return metadata_by_dir
 
     async def update_message_metadata(self, messages_file: Path, metadata: dict[int, dict[str, Any]]) -> None:

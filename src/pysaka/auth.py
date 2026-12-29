@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 from pathlib import Path
 from typing import Any, Optional, TypedDict, Union
@@ -17,13 +18,18 @@ os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")
 
 from playwright.async_api import async_playwright  # noqa: E402  (must follow the env pin above)
 
-from .client import GROUP_CONFIG, Group  # noqa: E402
+from .client import GROUP_CONFIG, Group, _redact_url  # noqa: E402
 
 logger = structlog.get_logger()
 
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+# Seconds the one-time Chromium download may take before it is stopped.
+_CHROMIUM_INSTALL_TIMEOUT = 900.0
+# Seconds to wait for a killed install process to be reaped.
+_KILLED_PROCESS_WAIT = 5.0
 
 
 class LoginCredentials(TypedDict):
@@ -153,7 +159,7 @@ class BrowserAuth:
                             captured_data["refresh_token"] = data["refresh_token"]
                             logger.debug("Captured refresh_token from signin response")
                     except Exception as e:
-                        logger.debug("Could not parse refresh_token from response", error=str(e))
+                        logger.debug("Could not parse refresh_token from response", error_type=type(e).__name__)
 
                 if token_future.done():
                     return
@@ -197,12 +203,13 @@ class BrowserAuth:
                     await page.evaluate("window.localStorage.clear(); window.sessionStorage.clear();")
                     logger.debug("Service domain localStorage/sessionStorage cleared")
                 except Exception as clear_err:
-                    logger.debug(f"Storage clear attempt (non-fatal): {clear_err}")
+                    logger.debug("Storage clear failed (non-fatal)", error_type=type(clear_err).__name__)
 
                 await page.goto(target_url, timeout=60000)
                 logger.debug(f"Navigated to auth URL: {target_url}")
             except Exception as e:
-                logger.warning(f"Navigation error (ignoring): {e}")
+                # Only the type: Playwright quotes the full URL, which may hold a sign-in code.
+                logger.warning("Login navigation failed (ignoring)", error_type=type(e).__name__)
 
             try:
                 # Wait for token capture (timeout 5 mins for interactive, 30s for headless/cached)
@@ -241,7 +248,7 @@ class BrowserAuth:
             except asyncio.TimeoutError:
                 logger.error("Login timed out.")
             except Exception as e:
-                logger.error(f"Login error: {e}")
+                logger.error("Login failed", error_type=type(e).__name__)
             finally:
                 # Single cleanup site for every path (success, timeout, error).
                 # Best-effort: a teardown error must never propagate out of a
@@ -252,7 +259,7 @@ class BrowserAuth:
                     else:
                         await browser.close()
                 except Exception as close_err:
-                    logger.debug(f"Browser close (non-fatal): {close_err}")
+                    logger.debug("Browser close failed (non-fatal)", error_type=type(close_err).__name__)
 
             return None
 
@@ -285,7 +292,7 @@ class BrowserAuth:
         """
         auth_dir = Path(auth_dir)
         if not auth_dir.exists():
-            logger.error(f"Auth directory {auth_dir} does not exist.")
+            logger.error("Headless refresh skipped", reason="auth_dir_missing", group=group.value)
             return None
 
         # A caller (e.g. the desktop app) can pin the refresh to the user's
@@ -331,7 +338,7 @@ class BrowserAuth:
                             captured_data.update(creds)
                             logger.debug(
                                 "Headless refresh captured token",
-                                capture_url=str(response.request.url),
+                                capture_url=_redact_url(str(response.request.url)),
                             )
                             if not token_future.done():
                                 token_future.set_result(True)
@@ -364,7 +371,7 @@ class BrowserAuth:
                 }
 
             except Exception as e:
-                logger.error(f"Headless refresh failed: {e}")
+                logger.error("Headless refresh failed", group=group.value, error_type=type(e).__name__)
                 return None
             finally:
                 try:
@@ -390,7 +397,6 @@ class BrowserAuth:
         else:
             channels_to_try = [None]
 
-        last_error: Optional[Exception] = None
         for ch in channels_to_try:
             try:
                 return await p.chromium.launch_persistent_context(
@@ -400,8 +406,16 @@ class BrowserAuth:
                     args=launch_args,
                 )
             except Exception as e:
-                last_error = e
-                if ch is None and "Executable doesn't exist" in str(e) and allow_download:
+                # Only a reason and the type are logged: Playwright's text carries the
+                # start command, with the profile path in it.
+                missing = "Executable doesn't exist" in str(e)
+                logger.warning(
+                    "Headless launch failed",
+                    channel=ch,
+                    reason="browser_missing" if missing else "launch_error",
+                    error_type=type(e).__name__,
+                )
+                if ch is None and missing and allow_download:
                     if await BrowserAuth._install_bundled_chromium():
                         try:
                             return await p.chromium.launch_persistent_context(
@@ -411,10 +425,14 @@ class BrowserAuth:
                                 args=launch_args,
                             )
                         except Exception as retry_error:
-                            last_error = retry_error
-                logger.warning(f"Headless launch failed (channel={ch!r}): {e}")
+                            logger.warning(
+                                "Headless launch failed",
+                                channel=ch,
+                                reason="after_install",
+                                error_type=type(retry_error).__name__,
+                            )
 
-        logger.error(f"Failed to launch headless browser: {last_error}")
+        logger.error("No headless browser could be launched", channels=channels_to_try)
         return None
 
     @staticmethod
@@ -423,30 +441,42 @@ class BrowserAuth:
 
         Used only by the library's bundled-Chromium fallback — never in a
         system-channel run — because it runs a Node download subprocess that
-        pops a console window in a windowed app. Returns True if the install
-        command ran to completion.
+        pops a console window in a windowed app. The event loop keeps running
+        meanwhile. Returns True only if the install command exited with code 0;
+        False when it failed, could not be started or was stopped after
+        ``_CHROMIUM_INSTALL_TIMEOUT`` seconds.
         """
         logger.info("Downloading headless browser for auto-refresh (one-time setup)...")
         # PY-CORE-04: PLAYWRIGHT_BROWSERS_PATH is pinned at import time (module
         # top) so the download lands where the already-running driver looks — we
         # must NOT set it here, after async_playwright() has spawned the driver.
+        process: Optional[asyncio.subprocess.Process] = None
         try:
-            import sys
+            from playwright._impl._driver import compute_driver_executable, get_driver_env
 
-            from playwright.__main__ import main
-
-            # In a frozen build, re-invoking sys.executable with '-m' fails (the
-            # exe parses '-m' as its own argument), so call the CLI entry directly.
-            old_argv = sys.argv
-            try:
-                sys.argv = ["playwright", "install", "chromium"]
-                main()
-            except SystemExit:
-                pass  # Playwright CLI calls sys.exit() on success
-            finally:
-                sys.argv = old_argv
-            logger.info("Playwright chromium installed successfully.")
-            return True
-        except Exception as install_error:
-            logger.error(f"Failed to auto-install Playwright browser: {install_error}")
+            # Run the driver's own CLI: `sys.executable -m playwright` fails in a frozen
+            # build, where the exe parses '-m' as its own argument. Older Playwright
+            # versions return one path, newer ones (node, cli.js).
+            driver: Any = compute_driver_executable()
+            command = [str(part) for part in (driver if isinstance(driver, tuple) else (driver,))]
+            process = await asyncio.create_subprocess_exec(*command, "install", "chromium", env=get_driver_env())
+            exit_code = await asyncio.wait_for(process.wait(), timeout=_CHROMIUM_INSTALL_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.error("Playwright chromium install failed", reason="timeout", timeout_s=_CHROMIUM_INSTALL_TIMEOUT)
             return False
+        except Exception as install_error:
+            logger.error(
+                "Playwright chromium install failed", reason="not_started", error_type=type(install_error).__name__
+            )
+            return False
+        finally:
+            # Timed out or cancelled: do not leave the download running.
+            if process is not None and process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, asyncio.TimeoutError):
+                    process.kill()
+                    await asyncio.wait_for(process.wait(), timeout=_KILLED_PROCESS_WAIT)
+        if exit_code != 0:
+            logger.error("Playwright chromium install failed", reason="exit_code", exit_code=exit_code)
+            return False
+        logger.info("Playwright chromium installed successfully.")
+        return True

@@ -9,6 +9,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from pysaka.blog import (
+    BlogListError,
     HinatazakaBlogScraper,
     NogizakaBlogScraper,
     SakurazakaBlogScraper,
@@ -77,12 +78,13 @@ class TestHinatazakaBlogScraperAsync:
 
     @pytest.mark.asyncio
     async def test_get_members_http_error(self, scraper, mock_session):
-        """Test member list fetch with HTTP error."""
+        """A member list that could not be read is an error, not an empty group."""
         mock_session.get.return_value = MockResponse(text="", status=500)
 
-        members = await scraper.get_members()
+        with pytest.raises(BlogListError) as exc:
+            await scraper.get_members()
 
-        assert members == {}
+        assert exc.value.status_code == 500
 
     @pytest.mark.asyncio
     async def test_get_members_empty_page(self, scraper, mock_session):
@@ -200,14 +202,14 @@ class TestHinatazakaBlogScraperAsync:
 
     @pytest.mark.asyncio
     async def test_get_blogs_metadata_http_error(self, scraper, mock_session):
-        """Test blog metadata fetch with HTTP error."""
+        """A list page that could not be read is an error, not the end of the list."""
         mock_session.get.return_value = MockResponse(text="", status=500)
 
-        blogs = []
-        async for blog in scraper.get_blogs_metadata("40", max_pages=1):
-            blogs.append(blog)
+        with pytest.raises(BlogListError) as exc:
+            async for _ in scraper.get_blogs_metadata("40", max_pages=1):
+                pass
 
-        assert len(blogs) == 0
+        assert exc.value.status_code == 500
 
     @pytest.mark.asyncio
     async def test_get_blog_detail_success(self, scraper, mock_session):

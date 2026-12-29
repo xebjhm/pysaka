@@ -14,6 +14,13 @@ to adjust sync behavior without modifying code.
 MEDIA_DOWNLOAD_CONCURRENCY_INITIAL = 20  # First sync: aggressive
 MEDIA_DOWNLOAD_CONCURRENCY_INCREMENTAL = 5  # Incremental: gentle on server
 
+# A media file the server says does not exist (404, 410) or whose URL is refused holds the
+# member's cursor back until this many failed tries were counted; then it is given up
+# (SyncManager.given_up_media). A try counts only when the last counted one is at least
+# this many seconds old: a little under a day, so that one sync a day counts every time.
+MEDIA_GIVE_UP_TRIES = 5
+MEDIA_GIVE_UP_INTERVAL = 20 * 3600.0
+
 
 # =============================================================================
 # Blog Sync Configuration (re-exported from blog.config for convenience)

@@ -14,9 +14,12 @@ from bs4 import BeautifulSoup
 
 from .base import (
     BaseBlogScraper,
+    BlogDetailError,
     BlogEntry,
     BlogGoneError,
+    BlogListError,
     MemberInfo,
+    SkippedPost,
     parse_jp_birthday,
 )
 from .config import (
@@ -56,6 +59,37 @@ def parse_jsonp(text: str, callback: str = "res") -> dict[str, Any]:
     json_str = text[len(prefix) : -1]
     result: dict[str, Any] = json.loads(json_str)
     return result
+
+
+def _data_rows(payload: Any, **context: Any) -> list[dict[str, Any]]:
+    """The ``data`` list of an API answer (every answer has one, empty at the end of a list).
+
+    Rows without a ``code`` stay in the result, for the caller to pass over; their
+    count is logged once with ``context``.
+
+    Raises:
+        ValueError: If there is no such list, e.g. in an error answer sent with HTTP 200, or
+            if a row is not an object or its ``code`` is not a plain value: such a row
+            cannot be named, so leaving it out would lose it silently. Also if there are
+            rows and none has a ``code``: that is not the end of a list.
+    """
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("no data list in the answer")
+    if any(not isinstance(row, dict) or isinstance(row.get("code"), (dict, list)) for row in rows):
+        raise ValueError("a row of the data list cannot be read")
+    without_code = sum(not row.get("code") for row in rows)
+    if without_code:
+        logger.warning("blog_api_rows_without_code", count=without_code, rows=len(rows), **context)
+        if without_code == len(rows):
+            raise ValueError("no row of the data list has a code")
+    return rows
+
+
+def _field_text(row: dict[str, Any], key: str) -> str:
+    """A field of a row as text; empty when it is absent or null."""
+    value = row.get(key)
+    return "" if value is None else str(value)
 
 
 def birthdays_from_member_json(data: dict[str, Any]) -> dict[str, str]:
@@ -102,39 +136,35 @@ class NogizakaBlogScraper(BaseBlogScraper):
 
         Returns:
             Dictionary mapping member_id (code) to member_name.
+
+        Raises:
+            BlogListError: If the list could not be read.
         """
         url = f"{self.base_url}/s/n46/api/list/member"
         params = {"callback": "res"}
 
-        async with self.session.get(url, params=params) as resp:
-            if resp.status != 200:
-                logger.warning(
-                    "failed_to_fetch_members",
-                    status=resp.status,
-                    url=url,
-                )
-                return {}
-
-            text = await resp.text()
-            try:
-                data = parse_jsonp(text)
-                return {
-                    member["code"]: member["name"]
-                    for member in data.get("data", [])
-                    if member.get("code")
-                    and member.get("name")
-                    and member.get("graduation") == "NO"  # Active members only
-                    and member.get("code") not in ("46", "10001")  # Exclude group accounts
-                }
-            except (ValueError, json.JSONDecodeError) as e:
-                logger.warning(
-                    "failed_to_parse_members",
-                    error=str(e),
-                )
-                return {}
+        text = await self._get_list_text(url, params, "failed_to_fetch_members")
+        try:
+            data = parse_jsonp(text)
+            return {
+                member["code"]: member["name"]
+                for member in _data_rows(data)
+                if member.get("code")
+                and member.get("name")
+                and member.get("graduation") == "NO"  # Active members only
+                and member.get("code") not in ("46", "10001")  # Exclude group accounts
+            }
+        except ValueError as e:  # JSONDecodeError included
+            logger.warning(
+                "failed_to_parse_members",
+                error_type=type(e).__name__,
+            )
+            raise BlogListError("Member list could not be read", 200, reason="unreadable") from e
 
     async def get_members_with_thumbnails(self) -> list[MemberInfo]:
         """Fetch blog members with their profile thumbnail URLs.
+
+        Unlike :meth:`get_members`, a refused or unreadable list gives no members, not an error.
 
         Uses the same JSON API as get_members but also extracts
         thumbnail URLs from the member data.
@@ -212,6 +242,26 @@ class NogizakaBlogScraper(BaseBlogScraper):
         logger.info("birthdays_fetched", count=len(birthdays))
         return birthdays
 
+    async def _read_list_page(
+        self, url: str, params: dict[str, Any], member_id: str, offset: int
+    ) -> list[dict[str, Any]]:
+        """Fetch the rows of one blog list page; an empty list is the end of the list.
+
+        Raises:
+            BlogListError: On any failure, see its ``reason``.
+        """
+        text = await self._get_list_text(url, params, "blog_list_fetch_failed", member_id=member_id, offset=offset)
+        try:
+            return _data_rows(parse_jsonp(text), member_id=member_id, offset=offset)
+        except ValueError as e:  # JSONDecodeError included
+            logger.warning(
+                "failed_to_parse_blog_list",
+                error_type=type(e).__name__,
+                member_id=member_id,
+                offset=offset,
+            )
+            raise BlogListError(f"Blog list at offset {offset} could not be read", 200, reason="unreadable") from e
+
     async def get_blogs_metadata(
         self,
         member_id: str,
@@ -231,6 +281,11 @@ class NogizakaBlogScraper(BaseBlogScraper):
 
         Yields:
             BlogEntry objects with metadata only.
+
+        Raises:
+            BlogListError: If a list page could not be read (after yielding the
+                entries of the pages before it).
+                Other exceptions pass through, see :class:`BaseBlogScraper`.
         """
         offset = 0
         page_size = 32
@@ -251,63 +306,52 @@ class NogizakaBlogScraper(BaseBlogScraper):
                 "callback": "res",
             }
 
-            async with self.session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    break
+            blogs = await self._read_list_page(url, params, member_id, offset)
+            if not blogs:
+                break
 
-                text = await resp.text()
-                try:
-                    data = parse_jsonp(text)
-                except (ValueError, json.JSONDecodeError):
-                    break
+            found_new = False
+            for blog in blogs:
+                blog_id = blog.get("code", "")
+                if not blog_id or blog_id in seen_ids:
+                    continue
 
-                blogs = data.get("data", [])
-                if not blogs:
-                    break
+                seen_ids.add(blog_id)
+                found_new = True
 
-                found_new = False
-                for blog in blogs:
-                    blog_id = blog.get("code", "")
-                    if not blog_id or blog_id in seen_ids:
-                        continue
+                # Parse date
+                published_at = parse_jst_datetime(_field_text(blog, "date"))
 
-                    seen_ids.add(blog_id)
-                    found_new = True
+                # PY-MGR-03: compare at day granularity (Nogizaka dates are
+                # time-precision, so this is equivalent for cross-day stops
+                # but avoids skipping a same-day newer blog); None date
+                # (PY-MGR-04) is never treated as "before".
+                if is_before_since_date(published_at, since_date):
+                    return
 
-                    # Parse date
-                    date_str = blog.get("date", "")
-                    published_at = parse_jst_datetime(date_str)
+                # Use main image as thumbnail - skip content image parsing
+                images: list[str] = []
+                main_img = blog.get("img")
+                if isinstance(main_img, str) and main_img:
+                    images.append(self.normalize_url(main_img))
 
-                    # PY-MGR-03: compare at day granularity (Nogizaka dates are
-                    # time-precision, so this is equivalent for cross-day stops
-                    # but avoids skipping a same-day newer blog); None date
-                    # (PY-MGR-04) is never treated as "before".
-                    if is_before_since_date(published_at, since_date):
-                        return
+                yield BlogEntry(
+                    id=blog_id,
+                    title=_field_text(blog, "title"),
+                    content="",  # Empty for metadata-only
+                    published_at=published_at,
+                    url=_field_text(blog, "link"),
+                    images=images,
+                    member_id=_field_text(blog, "arti_code"),
+                    member_name=_field_text(blog, "name"),
+                )
 
-                    # Use main image as thumbnail - skip content image parsing
-                    images: list[str] = []
-                    main_img = blog.get("img", "")
-                    if main_img:
-                        images.append(self.normalize_url(main_img))
+            if not found_new or len(blogs) < page_size:
+                break
 
-                    yield BlogEntry(
-                        id=blog_id,
-                        title=blog.get("title", ""),
-                        content="",  # Empty for metadata-only
-                        published_at=published_at,
-                        url=blog.get("link", ""),
-                        images=images,
-                        member_id=blog.get("arti_code", ""),
-                        member_name=blog.get("name", ""),
-                    )
-
-                if not found_new or len(blogs) < page_size:
-                    break
-
-                offset += page_size
-                page_count += 1
-                await asyncio.sleep(PAGE_DELAY)
+            offset += page_size
+            page_count += 1
+            await asyncio.sleep(PAGE_DELAY)
 
         # PY-MGR-05: warn when the safety cap (not an empty/short page) terminated
         # a full-history request so silent truncation is visible.
@@ -324,6 +368,8 @@ class NogizakaBlogScraper(BaseBlogScraper):
         self,
         member_id: str,
         since_date: datetime | None = None,
+        *,
+        skipped: list[SkippedPost] | None = None,
     ) -> AsyncIterator[BlogEntry]:
         """Yield blog entries with FULL content for a specific member.
 
@@ -333,9 +379,16 @@ class NogizakaBlogScraper(BaseBlogScraper):
         Args:
             member_id: The member's code (ct parameter).
             since_date: If provided, stop when reaching blogs before this date.
+            skipped: Caller-owned list that gets one ``SkippedPost`` per listed post
+                that is left out.
 
         Yields:
             BlogEntry objects for each blog post found.
+
+        Raises:
+            BlogListError: If a list page could not be read (after yielding the
+                entries of the pages before it).
+                Other exceptions pass through, see :class:`BaseBlogScraper`.
         """
         offset = 0
         page_size = 32
@@ -351,67 +404,44 @@ class NogizakaBlogScraper(BaseBlogScraper):
                 "callback": "res",
             }
 
-            async with self.session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(
-                        "blog_list_fetch_failed",
-                        status=resp.status,
-                        member_id=member_id,
-                        offset=offset,
-                    )
-                    break
+            blogs = await self._read_list_page(url, params, member_id, offset)
+            if not blogs:
+                break
 
-                text = await resp.text()
+            found_new = False
+            for blog in blogs:
+                blog_id = blog.get("code", "")
+                if not blog_id or blog_id in seen_ids:
+                    continue
+
+                seen_ids.add(blog_id)
+                found_new = True
+
                 try:
-                    data = parse_jsonp(text)
-                except (ValueError, json.JSONDecodeError) as e:
+                    entry = self._parse_blog_from_api(blog)
+
+                    # Check date filter with the time-precision API date. A
+                    # None date (unparseable, PY-MGR-04) is not treated as
+                    # "before" — yield it rather than truncating history.
+                    if since_date is not None and entry.published_at is not None and entry.published_at < since_date:
+                        return
+
+                    yield entry
+                except Exception as e:
                     logger.warning(
-                        "failed_to_parse_blog_list",
-                        error=str(e),
-                        member_id=member_id,
+                        "blog_parse_failed",
+                        blog_id=blog_id,
+                        error_type=type(e).__name__,
                     )
-                    break
+                    if skipped is not None:
+                        skipped.append(SkippedPost(blog_id, "unreadable"))
 
-                blogs = data.get("data", [])
-                if not blogs:
-                    break
+            if not found_new or len(blogs) < page_size:
+                break
 
-                found_new = False
-                for blog in blogs:
-                    blog_id = blog.get("code", "")
-                    if not blog_id or blog_id in seen_ids:
-                        continue
-
-                    seen_ids.add(blog_id)
-                    found_new = True
-
-                    try:
-                        entry = self._parse_blog_from_api(blog)
-
-                        # Check date filter with the time-precision API date. A
-                        # None date (unparseable, PY-MGR-04) is not treated as
-                        # "before" — yield it rather than truncating history.
-                        if (
-                            since_date is not None
-                            and entry.published_at is not None
-                            and entry.published_at < since_date
-                        ):
-                            return
-
-                        yield entry
-                    except Exception as e:
-                        logger.warning(
-                            "blog_parse_failed",
-                            blog_id=blog_id,
-                            error=str(e),
-                        )
-
-                if not found_new or len(blogs) < page_size:
-                    break
-
-                offset += page_size
-                page_count += 1
-                await asyncio.sleep(FULL_CONTENT_PAGE_DELAY)
+            offset += page_size
+            page_count += 1
+            await asyncio.sleep(FULL_CONTENT_PAGE_DELAY)
 
         # PY-MGR-05: warn when the safety cap terminated a full-history fetch.
         if page_count >= MAX_PAGES_SAFETY_CAP:
@@ -438,6 +468,9 @@ class NogizakaBlogScraper(BaseBlogScraper):
             A BlogEntry with full content.
 
         Raises:
+            BlogGoneError: If the list endpoint answered HTTP 404/410.
+            BlogDetailError: If a list page or the post's text could not be read (a
+                subclass of ``ValueError``).
             ValueError: If the blog post cannot be found.
         """
         # The Nogizaka API returns full content in list responses.
@@ -462,15 +495,15 @@ class NogizakaBlogScraper(BaseBlogScraper):
                 if resp.status in (404, 410):
                     raise BlogGoneError(f"Blog {blog_id} has been removed (HTTP {resp.status})")
                 if resp.status != 200:
-                    raise ValueError(f"Failed to fetch blog list: HTTP {resp.status}")
+                    raise BlogDetailError(
+                        f"Failed to fetch blog list: HTTP {resp.status}", resp.status, reason="refused"
+                    )
 
-                text = await resp.text()
                 try:
-                    data = parse_jsonp(text)
-                except (ValueError, json.JSONDecodeError) as e:
-                    raise ValueError(f"Failed to parse blog API response: {e}") from e
+                    blogs = _data_rows(parse_jsonp(await resp.text()), blog_id=blog_id, offset=offset)
+                except ValueError as e:  # JSONDecodeError and UnicodeDecodeError included
+                    raise BlogDetailError("Failed to parse blog API response", 200, reason="unreadable") from e
 
-                blogs = data.get("data", [])
                 if not blogs:
                     break
 
@@ -492,17 +525,22 @@ class NogizakaBlogScraper(BaseBlogScraper):
 
         Returns:
             Parsed BlogEntry.
+
+        Raises:
+            BlogDetailError: If the post's ``text`` is missing or is not text (an empty
+                one is a valid post).
         """
         blog_id = blog.get("code", "")
-        title = blog.get("title", "")
-        content = blog.get("text", "")
-        url = blog.get("link", "")
-        member_name = blog.get("name", "")
-        artist_code = blog.get("arti_code", "")
+        title = _field_text(blog, "title")
+        content = blog.get("text")
+        if not isinstance(content, str):
+            raise BlogDetailError(f"Blog {blog_id}: no text in the answer", 200, reason="unreadable")
+        url = _field_text(blog, "link")
+        member_name = _field_text(blog, "name")
+        artist_code = _field_text(blog, "arti_code")
 
         # Parse date: "2026/01/08 20:17:04"
-        date_str = blog.get("date", "")
-        published_at = parse_jst_datetime(date_str)
+        published_at = parse_jst_datetime(_field_text(blog, "date"))
 
         # Extract images from content
         images: list[str] = []

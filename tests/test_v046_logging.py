@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from structlog.testing import capture_logs
 
-from pysaka import roster
+from pysaka import ApiError, roster
 from pysaka.client import Client, Group
 from pysaka.manager import SyncManager, _error_origin
 
@@ -357,8 +357,9 @@ async def test_fetch_json_unexpected_error_logs_type_only(client, mock_session):
     resp = mock_session.get.return_value.__aenter__.return_value
     resp.status = 200
     resp.json = AsyncMock(side_effect=ValueError(f"bad body: {SECRET}"))
-    with capture_logs() as logs:
-        assert await client.fetch_json(mock_session, "/groups/1/timeline") is None
+    with capture_logs() as logs, pytest.raises(ApiError) as raised:
+        await client.fetch_json(mock_session, "/groups/1/timeline")
+    assert SECRET not in str(raised.value)
     (err,) = _events(logs, "Unexpected error fetching")
     assert err["endpoint"] == "/groups/1/timeline" and err["error_type"] == "ValueError"
     _no_text(logs)
@@ -425,8 +426,6 @@ async def test_network_and_timeout_errors_log_redacted_url_and_type_only(client,
     import asyncio
 
     import aiohttp
-
-    from pysaka import ApiError
 
     url_secret = "SECRETURL"
     for exc, label in (
