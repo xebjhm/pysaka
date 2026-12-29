@@ -25,6 +25,11 @@ from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is
 
 logger = structlog.get_logger()
 
+# What ``ClientResponse.json`` raises for a body that is not JSON. These errors hold the
+# whole body or the sent request headers (tokens), so an ``ApiError`` for one is raised
+# outside the handler: neither ``__cause__`` nor ``__context__`` then carries it.
+_PARSE_ERRORS = (aiohttp.ContentTypeError, json.JSONDecodeError, UnicodeDecodeError)
+
 # Endpoint path of a group's timeline; the only endpoint ``timeline_min_interval`` paces.
 _TIMELINE_ENDPOINT = re.compile(r"^/groups/\d+/timeline$")
 
@@ -37,9 +42,9 @@ TIMELINE_429_MAX_COOLDOWN = 900.0
 
 # Seconds an unanswered refresh is remembered for its credential. Its answer may have been
 # lost after the server replaced the session cookie, so a "session ended" answer to the
-# same credential in that time is checked once with the headless browser. Three times the
-# 10 minutes a caller may wait before it retries (the desktop app does), so that a late
-# retry still finds it; remembering too long costs at most one extra browser start.
+# same credential in that time is checked once with the headless browser. Long enough for
+# a caller that retries every few minutes to still find it on a late retry; remembering
+# too long costs at most one extra browser start.
 REFRESH_UNSETTLED_SECONDS = 1800.0
 # (service, credential fingerprint) -> ``time.monotonic()`` deadline. Process-wide, because
 # callers may build a new ``Client`` for every refresh. Guarded by the lock: clients may
@@ -572,9 +577,13 @@ class Client:
             ApiError: On every other failure, with ``status_code`` when there was an
                 answer: a refused request (403, any 4xx other than 404, a 401 that
                 stays after a successful token refresh), a server error (5xx) or any
-                other status, and a success answer whose body is ``null`` (status 200);
-                and without one: a network error, a timeout or a body that cannot be
-                parsed. Also when one of these hits the token refresh a 401 triggered.
+                other status, and a success answer whose body is ``null`` or cannot be
+                parsed (its own status, 200 for a GET); and without one: a network error or a timeout,
+                kept as ``__cause__``. An answer that cannot be parsed has no
+                ``__cause__``, because the parse error holds the body or the request
+                headers. Also when the token refresh a 401 triggered fails with a
+                network error, a timeout, a 5xx or an unreadable 200 (that last one
+                without ``status_code``).
             RateLimitedError: On HTTP 429 (also during or after a token refresh), and for a
                 timeline request made during the cooldown that follows such a 429
                 (not sent; ``retry_after`` is the remaining cooldown in seconds).
@@ -612,7 +621,21 @@ class Client:
                     status = resp.status
                     if status in success:
                         # 204 has no body; None would read as a 404.
-                        data = True if not read_body else {} if status == 204 else await resp.json()
+                        unreadable: Optional[str] = None
+                        try:
+                            data = True if not read_body else {} if status == 204 else await resp.json()
+                        except _PARSE_ERRORS as e:
+                            unreadable = type(e).__name__
+                        if unreadable is not None:
+                            # Outside the handler, see _PARSE_ERRORS.
+                            logger.warning(
+                                "API answer unreadable",
+                                method=method,
+                                endpoint=endpoint,
+                                status=status,
+                                error_type=unreadable,
+                            )
+                            raise ApiError("The answer could not be read", status)
                         if data is None:
                             logger.warning("API answer empty", method=method, endpoint=endpoint, status=status)
                             raise ApiError("The answer has no content", status)
@@ -701,13 +724,14 @@ class Client:
         at once, with the seconds left as ``retry_after``.
 
         Returns:
-            True if a refresh was performed (or another caller already refreshed
-            the token while this call waited on the lock); False otherwise.
+            True: a refresh was performed, or another caller already refreshed the
+            token while this call waited on the lock. Every failure raises.
 
         Raises:
             ApiError: The refresh could not be asked for now (network error,
                 timeout, 5xx or an unreadable 200). Usually not a lost sign-in:
-                retry later.
+                retry later. A network error or a timeout is kept as ``__cause__``;
+                a parse error is not, because it can hold tokens.
             RateLimitedError: The same for HTTP 429 (a subclass of ``ApiError``), and
                 during the cooldown that follows one.
             SessionExpiredError: The server says the session was invalidated.
@@ -811,6 +835,7 @@ class Client:
         if self.refresh_token:
             logger.debug("Attempting refresh using refresh_token...")
             sent.append(_refresh_key(self.group.value, self.refresh_token))
+            unreadable: Optional[ApiError] = None
             try:
                 async with session.post(
                     url, headers=refresh_headers, json={"refresh_token": self.refresh_token}
@@ -829,9 +854,14 @@ class Client:
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 # ValueError: a 200 whose body is not valid JSON (only a 200 body is read).
-                raise _refresh_unreachable(e, "refresh_token") from e
+                failure = _refresh_unreachable(e, "refresh_token")
+                if not isinstance(e, _PARSE_ERRORS):
+                    raise failure from e
+                unreadable = failure
             except Exception as e:
                 logger.warning("refresh_token refresh failed; falling back", error_type=type(e).__name__)
+            if unreadable is not None:
+                raise unreadable  # outside the handler, see _PARSE_ERRORS
 
         # Set when the session was reported ended but the browser still gets one try.
         session_ended: Optional[SessionExpiredError] = None
@@ -845,6 +875,7 @@ class Client:
             )
             sent.append(_refresh_key(self.group.value, self.cookies))
             cookie_status: Optional[int] = None
+            cookie_unreadable: Optional[ApiError] = None
             try:
                 # For web sessions, pass cookies with refresh_token:null
                 async with session.post(
@@ -932,11 +963,17 @@ class Client:
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
                 # ValueError: a body that claims to be JSON and is not.
                 if cookie_status != 400 or not isinstance(e, (aiohttp.ContentTypeError, ValueError)):
-                    raise _refresh_unreachable(e, "cookies") from e
-                # A 400 whose body is not JSON is still a refusal: go on to Plan C.
-                logger.warning("Cookie refresh refused without a readable reason", status=cookie_status)
+                    failure = _refresh_unreachable(e, "cookies")
+                    if not isinstance(e, _PARSE_ERRORS):
+                        raise failure from e
+                    cookie_unreadable = failure
+                else:
+                    # A 400 whose body is not JSON is still a refusal: go on to Plan C.
+                    logger.warning("Cookie refresh refused without a readable reason", status=cookie_status)
             except Exception as e:
                 logger.error("Cookie refresh attempt failed", error_type=type(e).__name__)
+            if cookie_unreadable is not None:
+                raise cookie_unreadable  # outside the handler, see _PARSE_ERRORS
 
         # 3. Try Headless Browser (Plan C)
         if self.auth_dir and self.auth_dir.exists():
@@ -1200,6 +1237,9 @@ class Client:
                 integer ``id`` (nothing usable, so the room is not read as empty).
             RateLimitedError: On HTTP 429 for any page (a subclass of
                 ``ApiError``), instead of returning ``[]`` or a partial list.
+            SessionExpiredError, RefreshFailedError: Auth failures of a page request,
+                and of the token refresh that precedes the one retry of a first
+                page without data (a 404, for example a closed room).
         """
         all_messages: dict[int, dict[str, Any]] = {}
         refused_ids = 0
@@ -1238,7 +1278,8 @@ class Client:
                     if page == 0 and not first_page_retried and await self.refresh_access_token(session):
                         first_page_retried = True
                         continue
-                    # fetch_json returns None only for a 404 (other failures raise).
+                    # No data: a 404 (the only failure fetch_json answers with None)
+                    # or an empty object.
                     # If we have already collected earlier (newer) pages and have NOT
                     # reached the cursor/end, returning that partial newest-only set
                     # would let the caller advance its timestamp cursor PAST the
@@ -1928,11 +1969,13 @@ class Client:
 
         Returns:
             The member dict (``id``, ``name``, ``thumbnail``, ``phone_image``, ...),
-            or None when the server refused to show this member (a 4xx other than
-            401 and 429) or the body is not a JSON object.
+            or None when the server does not show this member (a 4xx other than
+            401 and 429) or answered 200 with a body that is ``null``, cannot be
+            parsed or is not a JSON object.
 
         Raises:
-            ApiError: On a server error (5xx), a network error or a lasting 401.
+            ApiError: On a server error (5xx) or any other status, a network error, a
+                timeout or a lasting 401.
             RateLimitedError: On HTTP 429 (a subclass of ``ApiError``).
             SessionExpiredError: If the session is invalidated during the request.
             RefreshFailedError: If a 401 triggers a token refresh and it fails.
@@ -1940,8 +1983,10 @@ class Client:
         try:
             data = await self.fetch_json(session, f"/members/{member_id}")
         except ApiError as e:
-            # One profile that is not shown must not end the room it is looked up for.
-            if e.status_code is None or not 400 <= e.status_code < 500 or e.status_code in (401, 429):
+            # One profile that is not shown, or whose 200 answer cannot be read, must
+            # not end the room it is looked up for.
+            refused = e.status_code is not None and 400 <= e.status_code < 500
+            if e.status_code != 200 and (not refused or e.status_code in (401, 429)):
                 raise
             return None  # logged by _request
         if data is not None and not isinstance(data, dict):

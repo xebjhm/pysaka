@@ -1,6 +1,7 @@
 """The request helpers share one error contract: a failure raises, only a 404 is "nothing there"."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -118,6 +119,42 @@ async def test_unreadable_body_raises(client, call):
     assert SECRET not in str(raised.value)
 
 
+UNPARSABLE = pytest.mark.parametrize(
+    "error",
+    [
+        aiohttp.ContentTypeError(MagicMock(), (), status=200, message=SECRET),
+        json.JSONDecodeError("bad", SECRET, 0),
+        UnicodeDecodeError("utf-8", SECRET.encode("utf-8"), 0, 1, "bad"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+
+
+@UNPARSABLE
+@pytest.mark.parametrize(("call", "status"), [("fetch_json", 200), ("post_json", 201)])
+async def test_answer_that_cannot_be_parsed_raises_with_its_status(client, call, status, error):
+    with capture_logs() as logs, pytest.raises(ApiError) as raised:
+        await getattr(client, call)(_session(_answer(status, json_error=error)), "/account")
+
+    assert raised.value.status_code == status
+    # The parse error holds the body or the request headers, so it must not travel along.
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert SECRET not in str(raised.value) and SECRET not in repr(logs)
+    (entry,) = [e for e in logs if e["log_level"] in ("warning", "error")]
+    assert entry["event"] == "API answer unreadable" and entry["log_level"] == "warning"
+    assert (entry["endpoint"], entry["status"], entry["error_type"]) == ("/account", status, type(error).__name__)
+
+
+async def test_connection_error_has_no_status_and_keeps_its_cause(client):
+    refused = aiohttp.ClientConnectionError(SECRET)
+    lost = aiohttp.ClientPayloadError(SECRET)  # while the body of a 200 was read
+    for answer, error in ((refused, refused), (_answer(200, json_error=lost), lost)):
+        with pytest.raises(ApiError) as raised:
+            await client.fetch_json(_session(answer), "/account")
+        assert raised.value.status_code is None
+        assert raised.value.__cause__ is error
+
+
 @pytest.mark.parametrize("call", ["fetch_json", "post_json"])
 async def test_empty_answer_is_not_mistaken_for_not_found(client, call):
     with pytest.raises(ApiError) as raised:
@@ -172,6 +209,26 @@ async def test_member_profile_the_server_does_not_show_is_none(client):
     for answers in ([401, 401], [429], [500]):
         with pytest.raises(ApiError):
             await client.get_member(_session(*(_answer(s) for s in answers)), 22)
+
+
+async def test_member_profile_with_an_empty_answer_is_none(client):
+    assert await client.get_member(_session(_answer(200, None)), 22) is None
+
+
+@UNPARSABLE
+async def test_member_profile_that_cannot_be_parsed_is_none(client, error):
+    assert await client.get_member(_session(_answer(200, json_error=error)), 22) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [(_answer(500), 500), (aiohttp.ClientConnectionError(SECRET), None), (asyncio.TimeoutError(), None)],
+    ids=["server_error", "connection_error", "timeout"],
+)
+async def test_member_profile_that_could_not_be_asked_for_raises(client, answer, status):
+    with pytest.raises(ApiError) as raised:
+        await client.get_member(_session(answer), 22)
+    assert raised.value.status_code == status
 
 
 async def test_favorite_that_was_refused_raises(client):

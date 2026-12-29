@@ -1,6 +1,7 @@
 """A token refresh that could not be asked for is a passing failure, not a lost sign-in (SDK-1)."""
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -107,6 +108,35 @@ async def test_unreadable_200_is_a_passing_failure(client, headless, error):
     headless.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        _content_type_error(),
+        json.JSONDecodeError("bad", SECRET, 0),
+        UnicodeDecodeError("utf-8", SECRET.encode("utf-8"), 0, 1, "bad"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_unreadable_200_does_not_carry_the_parse_error(client, headless, error):
+    """The parse error holds the answer (fresh tokens) or the request headers (the cookie)."""
+    with capture_logs() as logs, pytest.raises(ApiError) as raised:
+        await client.refresh_access_token(_session(_answer(200, json_error=error)))
+
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert raised.value.status_code is None
+    assert SECRET not in str(raised.value) and SECRET not in repr(logs)
+    (entry,) = [e for e in logs if e["event"] == "Token refresh unavailable"]
+    assert entry["error_type"] == type(error).__name__
+    headless.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError(SECRET), asyncio.TimeoutError(SECRET)])
+async def test_unreachable_service_keeps_its_cause(client, error):
+    with pytest.raises(ApiError) as raised:
+        await client.refresh_access_token(_session(_unreachable(error)))
+    assert raised.value.__cause__ is error
+
+
 async def test_passing_failure_keeps_the_credentials_and_a_retry_succeeds(client, headless):
     before = (client.access_token, client.refresh_token, dict(client.cookies or {}))
     with pytest.raises(ApiError):
@@ -174,6 +204,17 @@ async def test_session_ended_after_a_lost_answer_tries_the_browser(cookie_client
 
     headless.assert_awaited_once()
     assert (cookie_client.access_token, cookie_client.cookies) == ("from-browser", {"session": "new"})
+
+
+async def test_session_ended_after_an_unparsable_answer_tries_the_browser(cookie_client, headless):
+    """An answer that could not be parsed may have carried the new cookie as well."""
+    with pytest.raises(ApiError):
+        await cookie_client.refresh_access_token(_session(_answer(200, json_error=_content_type_error())))
+    headless.return_value = {"access_token": "from-browser", "cookies": {"session": "new"}}
+
+    assert await cookie_client.refresh_access_token(_session(_answer(400, ENDED))) is True
+
+    headless.assert_awaited_once()
 
 
 async def test_session_ended_is_final_when_the_browser_fails_too(cookie_client, headless):
