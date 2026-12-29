@@ -12,16 +12,17 @@ pysaka uses **tag-triggered CI** with **OIDC trusted publishing** -- no API toke
 |----------|------|---------|
 | Tests | `.github/workflows/test.yml` | Push/PR to `main`, `dev` |
 | Publish to PyPI | `.github/workflows/publish.yml` | Version tags (`v*.*.*`) or GitHub Release |
-| Test Publish to TestPyPI | `.github/workflows/test-publish.yml` | Manual dispatch or PR to `main` |
+| Test Publish to TestPyPI | `.github/workflows/test-publish.yml` | Manual dispatch, or a PR to `main` that touches `pyproject.toml`, `src/` or a publish workflow |
 
 ## Release Process
 
 ### 1. Update Version
 
-Update the version in `pyproject.toml`:
+On a `release/vX.Y.Z` branch cut from `dev`, update the version in
+`pyproject.toml`:
 
 ```toml
-version = "0.2.0"
+version = "X.Y.Z"
 ```
 
 ### 2. Roll the Changelog
@@ -38,22 +39,30 @@ notes:
 3. Flag any `**Breaking:**` change prominently (it may warrant a minor/major
    bump per SemVer).
 
-### 3. Test with TestPyPI (Optional)
+### 3. Open the Release Pull Request
 
-Trigger the test publish workflow manually via GitHub Actions to validate the build:
+Open a pull request from `release/vX.Y.Z` into `main`, titled
+`chore(release): vX.Y.Z`. It changes `pyproject.toml`, so the TestPyPI workflow
+runs on it by itself. To run that workflow earlier, on any branch:
 
 ```bash
 # Via GitHub CLI
-gh workflow run test-publish.yml
+gh workflow run test-publish.yml --ref <branch>
 ```
 
 This builds the package with a dev suffix and publishes to [TestPyPI](https://test.pypi.org/p/pysaka). The workflow also verifies installation on Python 3.9 and 3.12.
 
+When all checks are green, merge it with a merge commit
+(`gh pr merge <number> --merge`).
+
 ### 4. Create and Push a Version Tag
 
+Tag the merge commit on `main`:
+
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git fetch origin
+git tag -a vX.Y.Z -m "Release vX.Y.Z" origin/main
+git push origin vX.Y.Z
 ```
 
 This triggers the `publish.yml` workflow, which:
@@ -74,8 +83,15 @@ triggers the publish workflow.
 Visit [https://pypi.org/project/pysaka/](https://pypi.org/project/pysaka/) to confirm the release is live.
 
 ```bash
-uv add pysaka==0.2.0
+uv add pysaka==X.Y.Z
 ```
+
+Check that the GitHub Release exists, then merge `main` back into `dev` and
+delete the release branch.
+
+SakaDesk pins an exact pysaka version and saka-cli a range, and the CI of both
+installs pysaka from PyPI, so release pysaka before a version of either that
+needs it.
 
 ## Prerequisites
 

@@ -107,28 +107,23 @@ This is non-negotiable. The changelog is our historical record and release notes
 
 ### How to Update the Changelog
 
+The format is defined in [`docs/DOC_FORMATS.md`](docs/DOC_FORMATS.md#changelogmd).
+A pull request with no change for users of the library adds no entry and says
+"No user-facing change." in its `## Changelog` section.
+
 1. Open `CHANGELOG.md`
 2. Find the `## [Unreleased]` section
-3. Add your change under the appropriate category:
-
-```markdown
-## [Unreleased]
-
-### Added
-- New feature description (#PR-number)
-
-### Changed
-- Modified behavior description (#PR-number)
-
-### Fixed
-- Bug fix description (#PR-number)
-```
+3. Add one entry per change that a developer using the library can see, under
+   its category (`Added`, `Changed`, `Fixed`, `Security`, `Deprecated`,
+   `Removed`). Name the API in backticks and say what it did before and does
+   now. Start a breaking change with `**Breaking:**` and add a migration hint.
 
 ---
 
 ## Commit Message Guidelines
 
-We follow the [Conventional Commits](https://www.conventionalcommits.org/) specification.
+We follow the [Conventional Commits](https://www.conventionalcommits.org/) specification;
+[`docs/DOC_FORMATS.md`](docs/DOC_FORMATS.md) has the exact rules for commits and pull requests.
 
 ### Format
 
@@ -144,10 +139,12 @@ We follow the [Conventional Commits](https://www.conventionalcommits.org/) speci
 | `fix` | Bug fix |
 | `docs` | Documentation only |
 | `refactor` | Code refactoring |
+| `perf` | Performance improvement |
 | `test` | Adding or updating tests |
 | `build` | Build system or dependencies |
 | `ci` | CI/CD configuration |
 | `chore` | Maintenance tasks |
+| `revert` | Revert of an earlier commit |
 
 ### Scope (Optional)
 
@@ -264,6 +261,9 @@ uv run pytest tests/ --hypothesis-show-statistics
 - [ ] Linting passes (`ruff`)
 - [ ] CHANGELOG.md is updated
 - [ ] New code has appropriate test coverage
+- [ ] [`docs/API.md`](docs/API.md) matches the code
+
+How a version is published is in [`docs/RELEASE_GUIDE.md`](docs/RELEASE_GUIDE.md).
 
 ---
 
