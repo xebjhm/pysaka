@@ -178,11 +178,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `RefreshFailedError` from that refresh is raised here too (a client that holds only an
   access token gets `RefreshFailedError` for a closed room).
 
-#### `download_file(session, url: str, filepath: Path, timestamp: str = None) -> bool`
+#### `download_file(session, url: str, filepath: Path, timestamp: str = None, *, retries: int = 3) -> bool`
 - **url**: Signed media URL. Failure logs carry only its scheme, host, port and path (never the
   query string or `user:password@`).
 - **filepath**: Local destination path.
-- **timestamp**: (Optional) Timestamp metadata.
+- **timestamp**: (Optional) Reserved, not used.
+- **retries**: Most attempts for one file before giving up.
 - **Returns**: `True` if success/exists.
 - **Reason**: `take_unavailable_reason(filepath) -> Optional[str]` tells, once, why the last download to
   `filepath` can never succeed: `http_404`, `http_410` or the `reason` of a refusal (below). `None`
@@ -197,6 +198,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `https://`; every request, the first included, is sent with `allow_redirects=False`. A refused
   redirect (`redirect_<reason>`, `redirect_without_location`, `redirect_limit`)
   returns `False` at once, without retries, and leaves no `.part` file.
+
+#### `download_message_media(session, message: dict, output_dir: Path) -> Optional[Path]`
+Download the picture, video or voice file of one message object to
+`<output_dir>/<picture|video|voice>/<message id>.<ext>`. For a whole backup use `SyncManager`.
+- **Returns**: The file's path, or `None` when the message has no media, its `id` is not an integer or the
+  download failed.
 
 #### `get_profile(session) -> Optional[dict]`
 - **Returns**: Dict containing profile info (nickname, etc.), or `None` on HTTP 404.
@@ -328,6 +335,10 @@ See the `ApiError` example below.
 
 #### `get_token_expiry_seconds() -> Optional[int]`
 - **Returns**: Seconds remaining until token expiry (can be negative if expired), or `None` if no token is set.
+
+#### `update_token(new_token: str, new_refresh_token: str = None) -> None` (async)
+Replace the client's access token (and refresh token, when given). With `use_token_storage=True` the new
+sign-in is also saved; a failed save is only logged.
 
 #### `save_session() -> None`
 Manually save current session to storage if configured.
@@ -474,7 +485,7 @@ author (no empty folder). Sync each with `sync_member` so their messages are no 
 - **Raises**: `ApiError` (including `RateLimitedError`), `SessionExpiredError` or
   `RefreshFailedError` from `Client.get_member`; none is cached, so isolate each room in the caller.
 
-#### `backfill_past_messages(session, group: dict, member: dict) -> int`
+#### `backfill_past_messages(session, group: dict, member: dict, media_queue: list = None) -> int`
 Merge the room's pre-subscription messages (`Client.get_past_messages`) into the member's archive
 and download their media. Requires a prior successful `sync_member` for the member. Runs once per
 member: `past_backfilled_at` is set in sync_state only when the request succeeded, no message failed
@@ -482,6 +493,9 @@ to normalize and every queued media file is on disk; otherwise the next call ret
 idempotent). A corrupt-file or count-mismatch recovery in `sync_member` clears the flag, so the
 next call merges the pre-subscription messages again. Never moves the cursor and never fires
 `on_new_messages`. Returns the number of messages added.
+- **media_queue**: (Optional) A caller-owned list. The media items are then appended to it, in the
+  `sync_member` format, instead of being downloaded here, and `past_backfilled_at` waits for
+  `finalize_deferred_media` when something was queued. Call it at most once per member before that.
 - **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. `OSError` (and other
   unexpected errors) after the fetch can propagate too, so wrap the call. These do not raise and
   leave the flag unset: a failed fetch (a warning is logged, returns 0) and, when the member has
@@ -489,7 +503,7 @@ next call merges the pre-subscription messages again. Never moves the cursor and
   untouched; a warning, with the found type for a non-object, is logged; returns 0) or whose write
   failed (logged by the write; returns 0).
 
-#### `sync_letters(session, group: dict, member: dict) -> int`
+#### `sync_letters(session, group: dict, member: dict, media_queue: list = None) -> int`
 Archive the account's sent letters to this member into `<member_dir>/letters.json` and each
 letter-card image into `<member_dir>/letters/<id>.<ext>`. `client_token` is never stored. Works for
 expired subscriptions (the server still returns their letters). Uses its own cursor
@@ -513,6 +527,10 @@ folder left under an old room name and a member folder left under an old member 
 with their `media_file` paths rewritten (as `sync_member` does), so letters and messages share one
 folder.
 
+With a `media_queue` list, letter-card images that are not on disk yet are appended to it instead of being
+downloaded here, and the cursor then waits for `finalize_deferred_media`. Call it at most once per member
+before that.
+
 `letters.json` shape, sorted by `created_at`:
 `{"version": 1, "letters": [{"id", "member_id", "text", "created_at", "updated_at", "is_favorite",
 "image_file", "width", "height"}]}`. `image_file` is relative to the member dir
@@ -525,6 +543,14 @@ missing file).
   and error type is logged and 0 returned, nothing is written and the letters cursor is untouched.
   `OSError` from file I/O after the fetch can propagate (like `backfill_past_messages`), so callers
   should wrap the call.
+
+#### `finalize_deferred_media() -> dict`
+Complete the `backfill_past_messages` and `sync_letters` calls that were given a `media_queue`. Call it after
+`process_media_queue` has worked through that queue. It sets `past_backfilled_at` or moves the letters cursor
+only where every queued file is on disk; the rest is tried again by the next sync. The waiting entries are
+kept in memory only, so a run that never calls it leaves them for the next sync.
+- **Returns**: `{"backfill_marked", "letters_marked", "still_pending", "saved"}`: three counts, and whether
+  `sync_state.json` was saved (`True` also when nothing had to be saved).
 
 #### `archive_account_profile(session) -> dict`
 Archive the account's own nickname and avatar for this service. Writes
@@ -836,6 +862,11 @@ All scrapers implement:
 - **Returns**: List of `MemberInfo` (id, name, thumbnail_url) for active members. Unlike `get_members`, a
   page the site refused is only logged, so the list can be empty or partial; network errors and timeouts
   propagate as `aiohttp.ClientError` / `asyncio.TimeoutError`.
+
+##### `get_member_birthdays() -> dict[str, str]`
+- **Returns**: Dictionary mapping each member's name, exactly as the site writes it, to `"YYYY-MM-DD"`.
+  Members whose birthday could not be read are left out. A failed request does not raise: the result is then
+  empty (warning `birthdays_unavailable`). Nogizaka's site has been seen answering without data.
 
 ##### `get_blogs_metadata(member_id: str, since_date: datetime = None, max_pages: int = 3, member_name: str = None) -> AsyncIterator[BlogEntry]`
 Fast metadata-only listing (parses list pages only, **no** detail fetches).
