@@ -135,20 +135,25 @@ class NogizakaBlogScraper(BaseBlogScraper):
         """Fetch available blog members from the JSON API.
 
         Returns:
-            Dictionary mapping member_id (code) to member_name.
+            Dictionary mapping member_id (code) to member_name, for the active members
+            only. Empty when the answer has a ``data`` list but no row of it is a
+            named active member (logged as ``member_list_without_members``): it does
+            not mean that the group has no members.
 
         Raises:
-            BlogListError: If the list could not be read.
+            BlogListError: If the request was refused (a status other than 200), the
+                answer could not be decoded or parsed or has no usable ``data`` list
+                (see :func:`_data_rows`), or on a network error or a timeout.
         """
         url = f"{self.base_url}/s/n46/api/list/member"
         params = {"callback": "res"}
 
         text = await self._get_list_text(url, params, "failed_to_fetch_members")
         try:
-            data = parse_jsonp(text)
-            return {
+            rows = _data_rows(parse_jsonp(text))
+            members = {
                 member["code"]: member["name"]
-                for member in _data_rows(data)
+                for member in rows
                 if member.get("code")
                 and member.get("name")
                 and member.get("graduation") == "NO"  # Active members only
@@ -160,6 +165,9 @@ class NogizakaBlogScraper(BaseBlogScraper):
                 error_type=type(e).__name__,
             )
             raise BlogListError("Member list could not be read", 200, reason="unreadable") from e
+        if not members:
+            logger.warning("member_list_without_members", site="nogizaka46", rows=len(rows), kept=0)
+        return members
 
     async def get_members_with_thumbnails(self) -> list[MemberInfo]:
         """Fetch blog members with their profile thumbnail URLs.

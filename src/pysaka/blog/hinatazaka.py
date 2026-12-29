@@ -81,10 +81,14 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         No authentication required.
 
         Returns:
-            Dictionary mapping member_id (ct parameter) to member_name.
+            Dictionary mapping member_id (ct parameter) to member_name. Empty when the
+            page answered 200 but no member could be read from it (logged as
+            ``member_list_without_members``), e.g. a maintenance page: it does not
+            mean that the group has no members.
 
         Raises:
-            BlogListError: If the list could not be read.
+            BlogListError: If the page was refused (a status other than 200) or could not
+                be decoded, or on a network error or a timeout.
         """
         url = f"{self.base_url}/s/official/diary/member"
         params = {"ima": "0000"}
@@ -94,7 +98,8 @@ class HinatazakaBlogScraper(BaseBlogScraper):
 
         members: dict[str, str] = {}
         # Look for member links in the member list
-        for link in soup.select('a[href*="ct="]'):
+        links = soup.select('a[href*="ct="]')
+        for link in links:
             href = str(link.get("href", ""))
             match = re.search(r"ct=(\d+)", href)
             if match:
@@ -111,6 +116,8 @@ class HinatazakaBlogScraper(BaseBlogScraper):
                 if name and member_id not in members and name not in self._GROUP_ACCOUNT_NAMES:
                     members[member_id] = name
 
+        if not members:
+            logger.warning("member_list_without_members", site="hinatazaka46", links=len(links), kept=0)
         return members
 
     async def get_members_with_thumbnails(self) -> list[MemberInfo]:
@@ -304,6 +311,10 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         The ct parameter filters .p-blog-article elements to show only
         the target member's blogs. Pagination continues until no articles found.
 
+        A page that answers 200 without any post entry ends the listing (logged as
+        ``blog_list_page_without_entries``). So a page served with 200 that is not a
+        list page (a maintenance page) cannot be told from the end of the list.
+
         Args:
             member_id: The member's UUID (ct parameter).
             since_date: If provided, stop when reaching blogs before this date.
@@ -341,6 +352,13 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             articles = soup.select(".p-blog-article")
 
             if not articles:
+                logger.info(
+                    "blog_list_page_without_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=len(seen_ids),
+                    method="get_blogs_metadata",
+                )
                 break
 
             for article in articles:
@@ -427,6 +445,10 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         The ct parameter filters .p-blog-article elements to show only
         the target member's blogs. Pagination continues until no articles found.
 
+        A page that answers 200 without any post entry ends the listing (logged as
+        ``blog_list_page_without_entries``). So a page served with 200 that is not a
+        list page (a maintenance page) cannot be told from the end of the list.
+
         Args:
             member_id: The member's UUID (ct parameter).
             since_date: If provided, stop when reaching blogs before this date.
@@ -443,6 +465,7 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         """
         page = 0
         seen_ids: set[str] = set()
+        yielded = 0
 
         while page < MAX_PAGES_SAFETY_CAP:
             url = f"{self.base_url}/s/official/diary/member/list"
@@ -456,6 +479,13 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             articles = soup.select(".p-blog-article")
 
             if not articles:
+                logger.info(
+                    "blog_list_page_without_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=yielded,
+                    method="get_blogs",
+                )
                 break
 
             for article in articles:
@@ -484,6 +514,7 @@ class HinatazakaBlogScraper(BaseBlogScraper):
                     if since_date is not None and entry.published_at is not None and entry.published_at < since_date:
                         return
 
+                    yielded += 1
                     yield entry
 
                     # Polite delay between requests

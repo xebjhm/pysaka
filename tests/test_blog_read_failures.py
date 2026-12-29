@@ -465,3 +465,75 @@ async def test_html_list_entry_with_nothing_but_its_link_is_kept(scraper_class, 
     scraper = _scraper(scraper_class, _page(list_page), _page("<html></html>"))
     (entry,) = [e async for e in scraper.get_blogs_metadata("40")]
     assert (entry.id, entry.title, entry.published_at, entry.images) == ("200", "", None, [])
+
+
+@TWO_POSTS
+@pytest.mark.parametrize(("method", "yielded"), [("get_blogs_metadata", 2), ("get_blogs", 1)])
+async def test_page_without_entries_that_ends_a_listing_is_logged(
+    scraper_class, list_page, detail_page, method, yielded
+):
+    details = [_page("", status=410), _page(detail_page)] if method == "get_blogs" else []
+    scraper = _scraper(scraper_class, _page(list_page), *details, _page("<html>メンテナンス中</html>"))
+    with capture_logs() as logs:
+        entries = [e async for e in getattr(scraper, method)("40")]
+    assert len(entries) == yielded
+    (entry,) = [e for e in logs if e["event"] == "blog_list_page_without_entries"]
+    assert (entry["member_id"], entry["page"], entry["yielded"]) == ("40", 1, yielded)
+    assert entry["method"] == method and entry["log_level"] == "info"
+
+
+@SITES
+@LISTINGS
+async def test_listing_asks_for_the_next_page_on_each_round(scraper_class, list_page, detail_page, method):
+    """The fake answers by the requested position, so asking for one page twice is seen."""
+    is_nogizaka = scraper_class is NogizakaBlogScraper
+    key, step = ("st", 32) if is_nogizaka else ("page", 1)
+    requested: list[int] = []
+
+    def get(url, params):
+        if key not in params:
+            return _page(detail_page)
+        position = params[key]
+        requested.append(position)
+        assert len(requested) <= 4, "the listing goes on after its end"
+        if position >= 3 * step:
+            return _nogi_page() if is_nogizaka else _page("<html></html>")
+        if is_nogizaka:
+            return _nogi_page(*({**GOOD_ROW, "code": str(1000 + position + n)} for n in range(step)))
+        return _page(list_page.replace("200", str(1000 + position)))
+
+    session = MagicMock()
+    session.get = MagicMock(side_effect=get)
+    options = {"max_pages": 10} if method == "get_blogs_metadata" else {}
+    read = [e.id async for e in getattr(scraper_class(session), method)("40", **options)]
+
+    assert requested == [0, step, 2 * step, 3 * step]
+    assert read == [str(1000 + n) for n in range(3 * step)]
+
+
+@pytest.mark.parametrize(
+    ("scraper_class", "page", "counts"),
+    [
+        (
+            HinatazakaBlogScraper,
+            '<a href="/s/official/diary/member/list?ct=0">日向坂46</a><p>メンテナンス中🎉</p>',
+            {"site": "hinatazaka46", "links": 1, "kept": 0},
+        ),
+        (
+            SakurazakaBlogScraper,
+            '<a href="/s/s46/artist/00"><div>櫻坂46</div></a><p>メンテナンス中🎉</p>',
+            {"site": "sakurazaka46", "links": 1, "kept": 0},
+        ),
+        (
+            NogizakaBlogScraper,
+            'res({"data":[{"code":"1","name":"桜🎉","graduation":"YES"},{"code":"2","name":"春"}]})',
+            {"site": "nogizaka46", "rows": 2, "kept": 0},
+        ),
+    ],
+    ids=["hinatazaka", "sakurazaka", "nogizaka"],
+)
+async def test_member_list_without_a_readable_member_is_empty_and_logged(scraper_class, page, counts):
+    with capture_logs() as logs:
+        assert await _scraper(scraper_class, _page(page)).get_members() == {}
+    (entry,) = logs
+    assert entry == {"event": "member_list_without_members", "log_level": "warning", **counts}

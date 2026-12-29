@@ -249,10 +249,14 @@ class BaseBlogScraper(ABC):
         """Fetch available blog members from the official site.
 
         Returns:
-            Dictionary mapping member_id to member_name.
+            Dictionary mapping member_id to member_name. Empty when the site answered
+            200 but no member could be read from the answer (logged as a warning),
+            e.g. a maintenance page on Hinatazaka or Sakurazaka. Do not take an empty
+            result as "the group has no members".
 
         Raises:
-            BlogListError: If the list could not be read: refused, unreadable, or a
+            BlogListError: If the list was refused, could not be decoded (on Nogizaka
+                also: has no usable ``data`` list), or met a
                 network error or timeout (see its ``reason``). An exception of
                 your own session wrapper passes through unchanged unless it is an
                 ``aiohttp.ClientError`` or a timeout; cancellation always does.
@@ -288,7 +292,10 @@ class BaseBlogScraper(ABC):
                 a network error or timeout: see its ``reason``), after yielding the
                 entries of the pages before it. Ending without an exception means
                 the end of the list, ``since_date``, ``max_pages`` or the safety cap
-                was reached. An exception of your own session wrapper passes
+                was reached. On Hinatazaka and Sakurazaka a page that answers 200
+                without any post entry is the end of the list, so a page served
+                with 200 that is not a list page (a maintenance page) cannot be
+                told from the end. An exception of your own session wrapper passes
                 through unchanged unless it is an ``aiohttp.ClientError`` or a timeout;
                 cancellation always does.
         """
@@ -322,7 +329,10 @@ class BaseBlogScraper(ABC):
             None when the site gave no readable date.
 
         Raises:
-            BlogListError: As for :meth:`get_blogs_metadata`; also when a post's own
+            BlogListError: As for :meth:`get_blogs_metadata`, with the same limit: on
+                Hinatazaka and Sakurazaka a page that answers 200 without any post
+                entry ends the listing, so a maintenance page served with 200 cannot
+                be told from the end. Also when a post's own
                 page meets a network error or a timeout. An exception of your own
                 session wrapper passes through unchanged as there, except that a
                 ``ValueError`` on a post's own page counts as an unreadable post.
