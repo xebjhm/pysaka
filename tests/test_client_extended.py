@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from pysaka import Client, Group, SessionExpiredError
+from pysaka import ApiError, Client, Group, SessionExpiredError
 
 
 class TestClientInitialization:
@@ -194,21 +194,23 @@ class TestClientFetchJson:
             await client.fetch_json(mock_session, "/test")
 
     @pytest.mark.asyncio
-    async def test_fetch_json_unexpected_status(self, client, mock_session):
-        """Test fetch_json handles unexpected status codes."""
+    async def test_fetch_json_refused_request_raises(self, client, mock_session):
+        """A refused request is an error, never "no data"."""
         mock_resp = mock_session.get.return_value.__aenter__.return_value
         mock_resp.status = 403  # Forbidden
 
-        result = await client.fetch_json(mock_session, "/test")
-        assert result is None
+        with pytest.raises(ApiError) as exc:
+            await client.fetch_json(mock_session, "/test")
+        assert exc.value.status_code == 403
 
     @pytest.mark.asyncio
-    async def test_fetch_json_generic_exception(self, client, mock_session):
-        """Test fetch_json handles generic exceptions."""
+    async def test_fetch_json_generic_exception_raises_api_error(self, client, mock_session):
+        """An unexpected exception surfaces as ApiError, by its type only."""
         mock_session.get.return_value.__aenter__.side_effect = Exception("Random error")
 
-        result = await client.fetch_json(mock_session, "/test")
-        assert result is None
+        with pytest.raises(ApiError) as exc:
+            await client.fetch_json(mock_session, "/test")
+        assert "Random error" not in str(exc.value)
 
 
 class TestClientRefreshToken:
@@ -548,8 +550,6 @@ class TestFetchJsonTimeout:
         """aiohttp's total timeout raises asyncio.TimeoutError (NOT a ClientError);
         fetch_json must translate it to ApiError instead of swallowing to None."""
         import asyncio
-
-        from pysaka import ApiError
 
         mock_session.get.return_value.__aenter__.side_effect = asyncio.TimeoutError()
 

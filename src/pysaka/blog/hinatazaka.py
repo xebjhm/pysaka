@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime
+from typing import Literal
 
 import aiohttp
 import structlog
@@ -13,9 +14,11 @@ from bs4 import BeautifulSoup
 
 from .base import (
     BaseBlogScraper,
+    BlogDetailError,
     BlogEntry,
     BlogGoneError,
     MemberInfo,
+    SkippedPost,
     parse_jp_birthday,
 )
 from .config import (
@@ -78,46 +81,49 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         No authentication required.
 
         Returns:
-            Dictionary mapping member_id (ct parameter) to member_name.
+            Dictionary mapping member_id (ct parameter) to member_name. Empty when the
+            page answered 200 but no member could be read from it (logged as
+            ``member_list_without_members``), e.g. a maintenance page: it does not
+            mean that the group has no members.
+
+        Raises:
+            BlogListError: If the page was refused (a status other than 200) or could not
+                be decoded, or on a network error or a timeout.
         """
         url = f"{self.base_url}/s/official/diary/member"
         params = {"ima": "0000"}
 
-        async with self.session.get(url, params=params) as resp:
-            if resp.status != 200:
-                logger.warning(
-                    "failed_to_fetch_members",
-                    status=resp.status,
-                    url=url,
-                )
-                return {}
+        html = await self._get_list_text(url, params, "failed_to_fetch_members")
+        soup = BeautifulSoup(html, "html.parser")
 
-            html = await resp.text()
-            soup = BeautifulSoup(html, "html.parser")
+        members: dict[str, str] = {}
+        # Look for member links in the member list
+        links = soup.select('a[href*="ct="]')
+        for link in links:
+            href = str(link.get("href", ""))
+            match = re.search(r"ct=(\d+)", href)
+            if match:
+                member_id = match.group(1)
+                # Get member name from the link text or parent element
+                name = link.get_text(strip=True)
+                if not name:
+                    # Try parent element
+                    parent = link.find_parent("div")
+                    if parent:
+                        name_elem = parent.select_one(".name, .p-blog-member__name")
+                        if name_elem:
+                            name = name_elem.get_text(strip=True)
+                if name and member_id not in members and name not in self._GROUP_ACCOUNT_NAMES:
+                    members[member_id] = name
 
-            members: dict[str, str] = {}
-            # Look for member links in the member list
-            for link in soup.select('a[href*="ct="]'):
-                href = str(link.get("href", ""))
-                match = re.search(r"ct=(\d+)", href)
-                if match:
-                    member_id = match.group(1)
-                    # Get member name from the link text or parent element
-                    name = link.get_text(strip=True)
-                    if not name:
-                        # Try parent element
-                        parent = link.find_parent("div")
-                        if parent:
-                            name_elem = parent.select_one(".name, .p-blog-member__name")
-                            if name_elem:
-                                name = name_elem.get_text(strip=True)
-                    if name and member_id not in members and name not in self._GROUP_ACCOUNT_NAMES:
-                        members[member_id] = name
-
-            return members
+        if not members:
+            logger.warning("member_list_without_members", site="hinatazaka46", links=len(links), kept=0)
+        return members
 
     async def get_members_with_thumbnails(self) -> list[MemberInfo]:
         """Fetch blog members with their profile thumbnail URLs.
+
+        Unlike :meth:`get_members`, a refused page gives no members, not an error.
 
         Scrapes the artist search page to get member profile images.
         Also scrapes the diary member page to catch mascots like ポカ.
@@ -305,6 +311,10 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         The ct parameter filters .p-blog-article elements to show only
         the target member's blogs. Pagination continues until no articles found.
 
+        A page that answers 200 without any post entry ends the listing (logged as
+        ``blog_list_page_without_entries``). So a page served with 200 that is not a
+        list page (a maintenance page) cannot be told from the end of the list.
+
         Args:
             member_id: The member's UUID (ct parameter).
             since_date: If provided, stop when reaching blogs before this date.
@@ -316,6 +326,11 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         Yields:
             BlogEntry objects with id, title, published_at, url, images.
             content will be empty - fetch with get_blog_detail() when needed.
+
+        Raises:
+            BlogListError: If a list page could not be read (after yielding the
+                entries of the pages before it).
+                Other exceptions pass through, see :class:`BaseBlogScraper`.
         """
         page = 0
         seen_ids: set[str] = set()
@@ -329,83 +344,80 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             url = f"{self.base_url}/s/official/diary/member/list"
             params = {"ima": "0000", "ct": member_id, "page": page}
 
-            async with self.session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(
-                        "blog_list_fetch_failed",
-                        status=resp.status,
-                        member_id=member_id,
-                        page=page,
-                    )
-                    break
+            html = await self._get_list_text(url, params, "blog_list_fetch_failed", member_id=member_id, page=page)
+            soup = BeautifulSoup(html, "html.parser")
 
-                html = await resp.text()
-                soup = BeautifulSoup(html, "html.parser")
+            # .p-blog-article elements are pre-filtered by ct parameter
+            # All articles on this page belong to the target member
+            articles = soup.select(".p-blog-article")
 
-                # .p-blog-article elements are pre-filtered by ct parameter
-                # All articles on this page belong to the target member
-                articles = soup.select(".p-blog-article")
+            if not articles:
+                logger.info(
+                    "blog_list_page_without_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=len(seen_ids),
+                    method="get_blogs_metadata",
+                )
+                break
 
-                if not articles:
-                    break
+            for article in articles:
+                link = article.select_one('a[href*="/diary/detail/"]')
+                if not link:
+                    continue
 
-                for article in articles:
-                    link = article.select_one('a[href*="/diary/detail/"]')
-                    if not link:
-                        continue
+                href = link.get("href", "")
+                match = re.search(r"/diary/detail/(\d+)", href)
+                if not match:
+                    continue
 
-                    href = link.get("href", "")
-                    match = re.search(r"/diary/detail/(\d+)", href)
-                    if not match:
-                        continue
+                blog_id = match.group(1)
+                if blog_id in seen_ids:
+                    continue
+                seen_ids.add(blog_id)
 
-                    blog_id = match.group(1)
-                    if blog_id in seen_ids:
-                        continue
-                    seen_ids.add(blog_id)
+                # Get member name from article (for metadata)
+                name_elem = article.select_one(".c-blog-article__name")
+                member_name = name_elem.get_text(strip=True) if name_elem else ""
 
-                    # Get member name from article (for metadata)
-                    name_elem = article.select_one(".c-blog-article__name")
-                    member_name = name_elem.get_text(strip=True) if name_elem else ""
+                # Parse title
+                title_elem = article.select_one(".c-blog-article__title")
+                title = title_elem.get_text(strip=True) if title_elem else ""
 
-                    # Parse title
-                    title_elem = article.select_one(".c-blog-article__title")
-                    title = title_elem.get_text(strip=True) if title_elem else ""
+                # Extract date (format: "2024.1.23 16:03")
+                date_elem = article.select_one(".c-blog-article__date")
+                date_text = date_elem.get_text(strip=True) if date_elem else ""
+                published_at = parse_jst_datetime(date_text)
 
-                    # Extract date (format: "2024.1.23 16:03")
-                    date_elem = article.select_one(".c-blog-article__date")
-                    date_text = date_elem.get_text(strip=True) if date_elem else ""
-                    published_at = parse_jst_datetime(date_text)
+                # Check date filter. PY-MGR-03: compare at day granularity so
+                # the "%Y.%m.%d" date-only fallback (midnight JST) does not skip
+                # a same-day newer blog against a time-precision cursor.
+                if is_before_since_date(published_at, since_date):
+                    return
 
-                    # Check date filter. PY-MGR-03: compare at day granularity so
-                    # the "%Y.%m.%d" date-only fallback (midnight JST) does not skip
-                    # a same-day newer blog against a time-precision cursor.
-                    if is_before_since_date(published_at, since_date):
-                        return
+                # Extract first image if present
+                images: list[str] = []
+                img = article.select_one("img")
+                if img:
+                    src = img.get("src", "")
+                    if src:
+                        images.append(self.normalize_url(src))
 
-                    # Extract first image if present
-                    images: list[str] = []
-                    img = article.select_one("img")
-                    if img:
-                        src = img.get("src", "")
-                        if src:
-                            images.append(self.normalize_url(src))
+                blog_url = self.normalize_url(href)
 
-                    blog_url = self.normalize_url(href)
+                yield BlogEntry(
+                    id=blog_id,
+                    title=title,
+                    content="",  # Empty - fetch with get_blog_detail() when needed
+                    published_at=published_at,
+                    url=blog_url,
+                    images=images,
+                    member_id=member_id,
+                    member_name=member_name,
+                )
 
-                    yield BlogEntry(
-                        id=blog_id,
-                        title=title,
-                        content="",  # Empty - fetch with get_blog_detail() when needed
-                        published_at=published_at,
-                        url=blog_url,
-                        images=images,
-                        member_id=member_id,
-                        member_name=member_name,
-                    )
-
-                page += 1
-                await asyncio.sleep(PAGE_DELAY)
+            page += 1
+            await asyncio.sleep(PAGE_DELAY)
 
         # PY-MGR-05: warn when the safety cap (not an empty page) terminated a
         # full-history request so truncation of a prolific member is not silent.
@@ -422,6 +434,8 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         self,
         member_id: str,
         since_date: datetime | None = None,
+        *,
+        skipped: list[SkippedPost] | None = None,
     ) -> AsyncIterator[BlogEntry]:
         """Yield blog entries with FULL content for a specific member.
 
@@ -431,91 +445,112 @@ class HinatazakaBlogScraper(BaseBlogScraper):
         The ct parameter filters .p-blog-article elements to show only
         the target member's blogs. Pagination continues until no articles found.
 
+        A page that answers 200 without any post entry ends the listing (logged as
+        ``blog_list_page_without_entries``). So a page served with 200 that is not a
+        list page (a maintenance page) cannot be told from the end of the list.
+
         Args:
             member_id: The member's UUID (ct parameter).
             since_date: If provided, stop when reaching blogs before this date.
+            skipped: Caller-owned list that gets one ``SkippedPost`` per listed post
+                that is left out.
 
         Yields:
             BlogEntry objects with full content for each blog post found.
+
+        Raises:
+            BlogListError: If a list page could not be read, or any page met a network
+                error or a timeout (after yielding the entries before it).
+                Other exceptions pass through, see :class:`BaseBlogScraper`.
         """
         page = 0
         seen_ids: set[str] = set()
+        yielded = 0
 
         while page < MAX_PAGES_SAFETY_CAP:
             url = f"{self.base_url}/s/official/diary/member/list"
             params = {"ima": "0000", "ct": member_id, "page": page}
 
-            async with self.session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(
-                        "blog_list_fetch_failed",
-                        status=resp.status,
-                        member_id=member_id,
-                        page=page,
+            html = await self._get_list_text(url, params, "blog_list_fetch_failed", member_id=member_id, page=page)
+            soup = BeautifulSoup(html, "html.parser")
+
+            # .p-blog-article elements are pre-filtered by ct parameter
+            # All articles on this page belong to the target member
+            articles = soup.select(".p-blog-article")
+
+            if not articles:
+                logger.info(
+                    "blog_list_page_without_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=yielded,
+                    method="get_blogs",
+                )
+                break
+
+            for article in articles:
+                link = article.select_one('a[href*="/diary/detail/"]')
+                if not link:
+                    continue
+
+                href = link.get("href", "")
+                match = re.search(r"/diary/detail/(\d+)", href)
+                if not match:
+                    continue
+
+                blog_id = match.group(1)
+                if blog_id in seen_ids:
+                    continue
+                seen_ids.add(blog_id)
+
+                # Fetch full blog detail
+                try:
+                    entry = await self.get_blog_detail(blog_id)
+                    entry.member_id = member_id
+
+                    # Check date filter with the time-precision detail date.
+                    # A None date (unparseable, PY-MGR-04) is not "before" —
+                    # yield it rather than truncating history.
+                    if since_date is not None and entry.published_at is not None and entry.published_at < since_date:
+                        return
+
+                    yielded += 1
+                    yield entry
+
+                    # Polite delay between requests
+                    await asyncio.sleep(DETAIL_DELAY)
+                except BlogGoneError as e:
+                    # Blog was deleted between list and detail fetch.
+                    # Skip it and continue yielding remaining older blogs.
+                    logger.info(
+                        "blog_detail_gone",
+                        blog_id=blog_id,
+                        error=str(e),
                     )
-                    break
+                    if skipped is not None:
+                        skipped.append(SkippedPost(blog_id, "gone"))
+                except ValueError as e:
+                    # A plain ValueError comes from parsing the page.
+                    reason: Literal["refused", "unreadable"] = (
+                        e.reason if isinstance(e, BlogDetailError) else "unreadable"
+                    )
+                    logger.warning(
+                        "blog_detail_fetch_failed",
+                        blog_id=blog_id,
+                        reason=reason,
+                        error_type=type(e).__name__,
+                        status=getattr(e, "status_code", None),
+                    )
+                    if skipped is not None:
+                        skipped.append(SkippedPost(blog_id, reason))
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                    # Not skipped: without a connection every further post would fail too.
+                    raise self._network_failure(
+                        e, "blog_detail_fetch_failed", member_id=member_id, blog_id=blog_id
+                    ) from e
 
-                html = await resp.text()
-                soup = BeautifulSoup(html, "html.parser")
-
-                # .p-blog-article elements are pre-filtered by ct parameter
-                # All articles on this page belong to the target member
-                articles = soup.select(".p-blog-article")
-
-                if not articles:
-                    break
-
-                for article in articles:
-                    link = article.select_one('a[href*="/diary/detail/"]')
-                    if not link:
-                        continue
-
-                    href = link.get("href", "")
-                    match = re.search(r"/diary/detail/(\d+)", href)
-                    if not match:
-                        continue
-
-                    blog_id = match.group(1)
-                    if blog_id in seen_ids:
-                        continue
-                    seen_ids.add(blog_id)
-
-                    # Fetch full blog detail
-                    try:
-                        entry = await self.get_blog_detail(blog_id)
-                        entry.member_id = member_id
-
-                        # Check date filter with the time-precision detail date.
-                        # A None date (unparseable, PY-MGR-04) is not "before" —
-                        # yield it rather than truncating history.
-                        if (
-                            since_date is not None
-                            and entry.published_at is not None
-                            and entry.published_at < since_date
-                        ):
-                            return
-
-                        yield entry
-
-                        # Polite delay between requests
-                        await asyncio.sleep(DETAIL_DELAY)
-                    except BlogGoneError as e:
-                        # Blog was deleted between list and detail fetch.
-                        # Skip it and continue yielding remaining older blogs.
-                        logger.info(
-                            "blog_detail_gone",
-                            blog_id=blog_id,
-                            error=str(e),
-                        )
-                    except ValueError as e:
-                        logger.warning(
-                            "blog_detail_fetch_failed",
-                            blog_id=blog_id,
-                            error=str(e),
-                        )
-
-                page += 1
-                await asyncio.sleep(FULL_CONTENT_PAGE_DELAY)
+            page += 1
+            await asyncio.sleep(FULL_CONTENT_PAGE_DELAY)
 
         # PY-MGR-05: warn when the safety cap terminated a full-history fetch.
         if page >= MAX_PAGES_SAFETY_CAP:
@@ -538,7 +573,9 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             A BlogEntry with full content.
 
         Raises:
-            ValueError: If the blog post cannot be parsed.
+            BlogGoneError: If the post was permanently removed (HTTP 404/410).
+            BlogDetailError: If the page answered with another status than 200 or has no
+                content element (a subclass of ``ValueError``).
         """
         # member_id is unused - Hinatazaka has direct detail URLs
         _ = member_id
@@ -549,9 +586,14 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             if resp.status in (404, 410):
                 raise BlogGoneError(f"Blog {blog_id} has been removed (HTTP {resp.status})")
             if resp.status != 200:
-                raise ValueError(f"Failed to fetch blog {blog_id}: HTTP {resp.status}")
+                raise BlogDetailError(
+                    f"Failed to fetch blog {blog_id}: HTTP {resp.status}", resp.status, reason="refused"
+                )
 
-            html = await resp.text()
+            try:
+                html = await resp.text()
+            except UnicodeDecodeError as e:
+                raise BlogDetailError(f"Blog {blog_id} could not be decoded", 200, reason="unreadable") from e
             return self._parse_blog_detail(html, blog_id, str(resp.url))
 
     def _parse_blog_detail(self, html: str, blog_id: str, url: str) -> BlogEntry:
@@ -566,7 +608,8 @@ class HinatazakaBlogScraper(BaseBlogScraper):
             Parsed BlogEntry.
 
         Raises:
-            ValueError: If required elements are not found.
+            BlogDetailError: If the content element is not found (one that is there
+                but empty is a valid post).
         """
         soup = BeautifulSoup(html, "html.parser")
 
@@ -593,18 +636,20 @@ class HinatazakaBlogScraper(BaseBlogScraper):
 
         # Extract content
         content_elem = soup.select_one(".c-blog-article__text")
-        content = ""
+        if content_elem is None:
+            # E.g. a maintenance page: not an empty post, but one that was not read.
+            logger.warning("blog_detail_content_missing", blog_id=blog_id)
+            raise BlogDetailError(f"Blog {blog_id}: no content element in the page", 200, reason="unreadable")
+
+        # Get raw HTML content and normalize URLs within it
+        content = self.normalize_html_urls(str(content_elem))
+
+        # Extract image URLs
         images: list[str] = []
-
-        if content_elem:
-            # Get raw HTML content and normalize URLs within it
-            content = self.normalize_html_urls(str(content_elem))
-
-            # Extract image URLs
-            for img in content_elem.select("img"):
-                src = img.get("src", "")
-                if src:
-                    images.append(self.normalize_url(src))
+        for img in content_elem.select("img"):
+            src = img.get("src", "")
+            if src:
+                images.append(self.normalize_url(src))
 
         return BlogEntry(
             id=blog_id,

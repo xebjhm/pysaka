@@ -7,6 +7,177 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+### Added
+- `SyncManager.sync_state_problem`: `None` after a normal load, `"unreadable"`
+  when `sync_state.json` could not be read (locked, or on a drive that is not
+  ready) and `"corrupt"` when it was damaged and has been set aside.
+- `pysaka.client.REFRESH_UNSETTLED_SECONDS` (30 minutes): how long a token
+  refresh that got no answer is remembered.
+- `pysaka.blog.BlogListError` (a subclass of `ApiError`): raised by the blog
+  scrapers when a blog or member list could not be read to its end. `reason`
+  is `"refused"`, `"unreadable"` or `"network"`; for `"network"` the
+  `status_code` is `None` and the original error is the `__cause__`.
+- `pysaka.blog.BlogDetailError` (a subclass of `ValueError`): raised by
+  `get_blog_detail` for a page that answered but could not be read. `reason`
+  is `"refused"` or `"unreadable"`, with the `status_code`.
+- `pysaka.blog.SkippedPost(id, reason)` and the keyword `skipped=` of the
+  scrapers' `get_blogs`: posts left out of a listing are appended to the
+  caller's list, with `reason` `"refused"`, `"unreadable"` or `"gone"` (the
+  post's page answered 404 or 410).
+- `TokenManager.load_session_strict` and `delete_session_strict`
+  (`KeyringStore.load_strict` / `delete_strict`), with
+  `pysaka.credentials.CredentialStoreError` (`reason` `"unavailable"`,
+  `"unreadable"` or `"not_deleted"`). They tell "no entry" from "the store
+  could not be read"; `load_session` still answers `None` for both, and
+  `delete_session` reports nothing.
+- `SyncManager.given_up_media()`: the media files that were given up and are
+  still missing (see Changed). It reads from disk, so call it off the event
+  loop. `SyncManager.prepare_messages` takes an optional `given_up=()`.
+- `Client.take_unavailable_reason(path)`: why the last download of that file
+  was refused (`http_404`, `http_410` or a refusal code), once.
+- `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) and `MEDIA_GIVE_UP_INTERVAL`
+  (20 hours); `pysaka.client.REFRESH_429_COOLDOWN` (60 seconds) and
+  `REFRESH_429_MAX_COOLDOWN` (15 minutes).
+
+### Changed
+- **Breaking:** `Client.refresh_access_token` and `Client.refresh_if_needed`
+  now raise `ApiError` (`RateLimitedError` for HTTP 429) when the refresh meets
+  a network error, a timeout, a 5xx or a 200 whose body cannot be parsed as
+  JSON, and they try no other refresh path after it (an empty 200 body is
+  taken as a refusal: the next path is tried). Before, they went on to the
+  cookies, started a hidden browser and then raised `RefreshFailedError`
+  ("please log in again") although the session was still good. A 5xx and a 429 carry
+  their `status_code`, the others have none; a network error or a timeout is
+  the `__cause__`, a body that is not JSON is not kept. Migration: callers
+  that catch only `AuthError` (or its two subclasses) around a refresh must
+  also catch `ApiError`, keep the session, and try again later.
+- When a refresh got no answer (an `ApiError` other than a 429 or a connection
+  that was never made, or a cancellation while the request was out) and a later
+  refresh with the same credential, from any `Client` in the process, is told
+  within `REFRESH_UNSETTLED_SECONDS` that the session ended, the headless
+  browser is tried once (if `auth_dir` exists) before `SessionExpiredError` is
+  raised. The lost answer may have carried a new session cookie.
+- **Breaking:** `Client.fetch_json` returns `None` only for a 404. A refusal
+  (another 4xx, a lasting 401), a network error, a timeout, a body that cannot
+  be parsed and a 200 whose body is `null` now raise `ApiError`
+  (`RateLimitedError` for a 429). `status_code` is the HTTP status of the
+  answer, also when its body could not be parsed, and `None` for a network
+  error or a timeout (kept as `__cause__`). Migration: catch `ApiError`
+  wherever `None` was taken to mean "failed".
+- **Breaking:** `Client.get_groups` raises `ApiError` on every failure, a 404
+  included, so `[]` now means "no groups". Before, a refused request also
+  gave `[]`. The error for a 404 or for an answer that is not a list has no
+  `status_code`. Migration: code that took an empty list for a failure
+  (`if not groups:`) must catch `ApiError`.
+- **Breaking:** `Client.get_members`, `get_messages`, `get_news`, `get_tags`,
+  `get_fc_contents`, `get_organizations`, `get_products`, `get_profile`,
+  `get_account`, `get_letters`, `get_past_messages`,
+  `get_subscription_streak` and `mark_group_read` raise `ApiError` when the
+  request is refused or fails. Of the failures, only a 404 still gives their
+  empty value (`get_messages` without a cursor raises for a 404 too). A 200
+  answer without entries gives it as before, and so does one without the
+  expected list for the calls that read a named list (`get_news`, `get_tags`,
+  `get_fc_contents`, `get_organizations`, `get_products`, `get_letters`,
+  `get_past_messages`).
+  `Client.get_member` returns `None` for a 4xx other than 401 and 429 and for
+  a 200 it cannot read, and raises for a lasting 401, a 5xx, a network error
+  and a timeout. Migration: catch `ApiError` wherever the empty value was
+  taken to mean "failed".
+- **Breaking:** `Client.post_json`, `add_favorite`, `delete_json` and
+  `remove_favorite` return `None` / `False` only for a 404 and raise
+  `ApiError` otherwise (`RateLimitedError` for a 429). Before, a refusal
+  gave `None` (`post_json`) or `False` (`add_favorite`) and a timeout came
+  out as `asyncio.TimeoutError`, and `delete_json` and `remove_favorite`
+  returned `False` for every failure, a network error, a timeout and a 5xx
+  included.
+  `post_json` gives the body of a 201 and `{}` for a 204, which used to read
+  as failures. Migration: catch `ApiError` around these calls; `None` /
+  `False` now only means "not there".
+- **Breaking:** the blog scrapers' `get_blogs_metadata`, `get_blogs` and
+  `get_members` raise `BlogListError` for a refused page, an answer that
+  cannot be decoded (on Nogizaka also one without its `data` list), a network
+  error or a timeout, after the entries read so far. Before, a refused page
+  ended a listing without an exception and `get_members` returned `{}`, so a
+  refusal read as "the end" or "nobody", and network errors and timeouts came
+  out as `aiohttp.ClientError` / `asyncio.TimeoutError`. Migration: catch
+  `BlogListError` (move what your handlers for those two did to it) and do not
+  record a list as complete when it was raised; with `get_blogs`, also look
+  at `skipped`, because a post whose own page was refused is left out without
+  an exception. One limit remains on Hinatazaka and Sakurazaka: a page that
+  answers 200 without any post entry (a maintenance page, for example) ends
+  the listing like the real end, and `get_members` returns `{}` for a page
+  without a member (on Nogizaka: for a list without a named active member).
+  Both are logged (`blog_list_page_without_entries` or, on Sakurazaka,
+  `blog_list_page_without_new_entries`; `member_list_without_members`); do
+  not take `{}` as "the group has no members". Handlers for `aiohttp.ClientError` and
+  `asyncio.TimeoutError` around these three calls no longer match. Any
+  other exception from a caller's own session passes through unchanged, and
+  so does cancellation; the one exception is a `ValueError` on a post's own
+  page in `get_blogs`, which counts as an unreadable post.
+- **Breaking:** `get_blog_detail` raises `BlogDetailError` for every page that
+  answered but could not be read. Hinatazaka and Sakurazaka used to return an
+  empty post for a page without content; Nogizaka read an answer without a
+  `data` list as "not found". Migration: catch `BlogDetailError` before
+  `ValueError` (it is one) and try the post again later. "Not found" stays a
+  plain `ValueError`, and network errors and timeouts are still raised as
+  they come, so keep those handlers there.
+- Nogizaka listings: a post whose date is `null` or cannot be parsed is kept
+  with `published_at=None` (handle `None` when sorting or formatting); a post
+  without readable text is a `SkippedPost` in `get_blogs`, not an empty post;
+  rows without a `code` are passed over with one log line per page, and a page
+  that has only such rows raises `BlogListError("unreadable")`. `title`,
+  `url`, `member_id` and `member_name` are `""` where the API sends `null`
+  (they were `None`), and a number there becomes text.
+- `SyncManager.sync_member` gives up on a media file that is gone for good.
+  A file that answers 404 or 410, or whose address is refused, is counted;
+  after `MEDIA_GIVE_UP_TRIES` tries at least `MEDIA_GIVE_UP_INTERVAL` apart
+  it is recorded in `sync_state.json` and no longer holds the cursor. Before,
+  one such file held the cursor for good. A file given up because its address
+  was refused is asked for again when the message comes back with one that is
+  accepted; one given up for a 404, a 410 or a refused redirect is not
+  (`reconcile_member_media` still tries it).
+  `SyncManager.process_media_queue` counts the tries and saves
+  `sync_state.json` once when a count changed; pass queue items on unchanged
+  (they carry a new key, `state_key`).
+- **Breaking:** `SyncManager.process_media_queue` calls
+  `Client.take_unavailable_reason(path)` after a failed download. Migration:
+  a hand-written stand-in for `Client` that drives a `SyncManager` needs that
+  method; returning `None` is enough.
+- After a 429 on a token refresh, `Client.refresh_access_token` (and every
+  request that needs a refresh) raises `RateLimitedError` without sending a
+  request until the wait is over: the server's `Retry-After`, at most
+  `REFRESH_429_MAX_COOLDOWN`, or `REFRESH_429_COOLDOWN` when it gives none.
+  Keep the credentials and wait `retry_after` seconds.
+- `KeyringStore` and `TokenManager`: while the test of the keyring backend
+  keeps failing, only the first failure in a row logs the "Default keyring
+  backend seems broken" warning and the two "no secure backend" errors; the
+  repeats log the same text at debug, so a caller that retries during an
+  outage no longer fills its log. The first success after such a run logs
+  `saka.cred.keyring_available_again` (info, `failed_attempts`). The
+  plaintext fallback's own lines are logged every time, as before, and what
+  is raised is unchanged.
+
+### Fixed
+- `SyncManager` no longer replaces a `sync_state.json` it could not read with
+  an empty one. A file that is locked, or on a drive that is not ready, is
+  retried and then left alone (saves are refused); a damaged one is renamed to
+  `sync_state.json.corrupt-<UTC timestamp>`.
+- `SyncManager.sync_member` renames an unreadable `messages.json` to
+  `messages.json.corrupt-<UTC timestamp>` before it writes the rebuilt archive
+  (at most five copies are kept). Before, the damaged file was overwritten.
+- The automatic Chromium download in `BrowserAuth.refresh_token_headless` no
+  longer blocks the event loop, and a failed download is reported as failed.
+  It is stopped after 15 minutes and not resumed; on a slow line, install
+  Chromium yourself first (see `auto_install` in `docs/API.md`).
+
+### Security
+- `BrowserAuth` and the token refresh no longer log file paths, URLs that can
+  carry sign-in data, or the error text of Playwright or the credential store,
+  only the error type and a reason. The body of a 400 answer to a token
+  refresh is no longer logged, only its status and length.
+
 ## [0.4.10] - 2026-12-16
 
 ### Fixed
@@ -575,7 +746,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure credential storage via system keyring
 - Token refresh without storing plaintext credentials
 
-[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.4.10...HEAD
+[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/xebjhm/pysaka/compare/v0.4.10...v0.5.0
 [0.4.10]: https://github.com/xebjhm/pysaka/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/xebjhm/pysaka/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/xebjhm/pysaka/compare/v0.4.7...v0.4.8

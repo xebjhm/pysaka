@@ -184,6 +184,7 @@ class TestSakurazakaBlogScraper:
         <body>
             <div class="date">2026/1/08</div>
             <div class="name">Test Member</div>
+            <div class="box-article"></div>
         </body>
         </html>
         """

@@ -8,9 +8,12 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import Any, Literal
 
 import aiohttp
 import structlog
+
+from ..exceptions import ApiError
 
 logger = structlog.get_logger(__name__)
 
@@ -46,6 +49,58 @@ class BlogGoneError(Exception):
     """Raised when a blog post has been permanently removed (HTTP 404/410)."""
 
     pass
+
+
+class BlogListError(ApiError):
+    """Raised when a blog or member list could not be read to its end.
+
+    Entries already yielded are valid, but the list is not complete.
+
+    Attributes:
+        reason: ``"refused"`` (an HTTP status other than 200), ``"unreadable"`` (an
+            answer whose content could not be read) or ``"network"`` (no answer: a
+            network error or a timeout, kept as ``__cause__``).
+        status_code: The HTTP status; None for ``"network"``.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        *,
+        reason: Literal["refused", "unreadable", "network"] = "refused",
+    ):
+        super().__init__(message, status_code)
+        self.reason = reason
+
+
+class BlogDetailError(ValueError):
+    """Raised when a post's own page answered but could not be read; it may work later.
+
+    Attributes:
+        reason: ``"refused"`` (an HTTP status other than 200, 404 and 410) or
+            ``"unreadable"`` (e.g. a maintenance page without the content element).
+        status_code: The HTTP status.
+    """
+
+    def __init__(self, message: str, status_code: int, *, reason: Literal["refused", "unreadable"]):
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class SkippedPost:
+    """A listed post that ``get_blogs`` had to leave out.
+
+    Attributes:
+        id: The blog ID.
+        reason: ``"refused"`` or ``"unreadable"`` (see :class:`BlogDetailError`), or
+            ``"gone"`` when the post was removed for good (HTTP 404/410).
+    """
+
+    id: str
+    reason: Literal["refused", "unreadable", "gone"]
 
 
 @dataclass
@@ -114,6 +169,34 @@ class BaseBlogScraper(ABC):
         """
         self.session = session
 
+    async def _get_list_text(self, url: str, params: dict[str, Any], event: str, **context: Any) -> str:
+        """GET one page of a blog or member list and return its text.
+
+        The response is closed on return. A failure is logged as ``event`` with
+        ``context`` and raised.
+
+        Raises:
+            BlogListError: On any failure, see its ``reason``.
+        """
+        try:
+            async with self.session.get(url, params=params) as resp:
+                if resp.status != 200:
+                    logger.warning(event, status=resp.status, reason="refused", **context)
+                    raise BlogListError(f"List page failed: HTTP {resp.status}", resp.status)
+                try:
+                    return await resp.text()
+                except UnicodeDecodeError as e:
+                    logger.warning(event, status=200, reason="unreadable", error_type=type(e).__name__, **context)
+                    raise BlogListError("List page could not be decoded", 200, reason="unreadable") from e
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise self._network_failure(e, event, **context) from e
+
+    @staticmethod
+    def _network_failure(error: Exception, event: str, **context: Any) -> BlogListError:
+        """Log a network error or timeout (its type only) and return the error to raise."""
+        logger.warning(event, reason="network", error_type=type(error).__name__, **context)
+        return BlogListError(f"Network error: {type(error).__name__}", reason="network")
+
     def normalize_url(self, url: str) -> str:
         """Normalize a URL to be absolute.
 
@@ -166,7 +249,17 @@ class BaseBlogScraper(ABC):
         """Fetch available blog members from the official site.
 
         Returns:
-            Dictionary mapping member_id to member_name.
+            Dictionary mapping member_id to member_name. Empty when the site answered
+            200 but no member could be read from the answer (logged as a warning),
+            e.g. a maintenance page on Hinatazaka or Sakurazaka. Do not take an empty
+            result as "the group has no members".
+
+        Raises:
+            BlogListError: If the list was refused, could not be decoded (on Nogizaka
+                also: has no usable ``data`` list), or met a
+                network error or timeout (see its ``reason``). An exception of
+                your own session wrapper passes through unchanged unless it is an
+                ``aiohttp.ClientError`` or a timeout; cancellation always does.
         """
         pass
 
@@ -191,7 +284,20 @@ class BaseBlogScraper(ABC):
                 Some sites include "featured" blogs from other members.
 
         Yields:
-            BlogEntry objects with metadata only (content is empty).
+            BlogEntry objects with metadata only (content is empty). ``published_at``
+            is None when the site gave no readable date.
+
+        Raises:
+            BlogListError: If a list page could not be read (refused, unreadable, or
+                a network error or timeout: see its ``reason``), after yielding the
+                entries of the pages before it. Ending without an exception means
+                the end of the list, ``since_date``, ``max_pages`` or the safety cap
+                was reached. On Hinatazaka and Sakurazaka a page that answers 200
+                without any post entry is the end of the list, so a page served
+                with 200 that is not a list page (a maintenance page) cannot be
+                told from the end. An exception of your own session wrapper passes
+                through unchanged unless it is an ``aiohttp.ClientError`` or a timeout;
+                cancellation always does.
         """
         pass
 
@@ -200,6 +306,8 @@ class BaseBlogScraper(ABC):
         self,
         member_id: str,
         since_date: datetime | None = None,
+        *,
+        skipped: list[SkippedPost] | None = None,
     ) -> AsyncIterator[BlogEntry]:
         """Yield blog entries with FULL content for a specific member.
 
@@ -209,9 +317,25 @@ class BaseBlogScraper(ABC):
         Args:
             member_id: The ID of the member whose blogs to fetch.
             since_date: If provided, only yield blogs published after this date.
+            skipped: A caller-owned list; one :class:`SkippedPost` is appended for
+                each listed post that is left out. Use one list per call: calls on
+                the same scraper may run at the same time.
 
         Yields:
-            BlogEntry objects for each blog post found.
+            BlogEntry objects for each blog post found. A post whose own page was
+            refused, unreadable or gone is logged, added to ``skipped`` and left out;
+            the listing goes on. A Nogizaka row without an ID is only logged (as a
+            count per page): it cannot be named in ``skipped``. ``published_at`` is
+            None when the site gave no readable date.
+
+        Raises:
+            BlogListError: As for :meth:`get_blogs_metadata`, with the same limit: on
+                Hinatazaka and Sakurazaka a page that answers 200 without any post
+                entry ends the listing, so a maintenance page served with 200 cannot
+                be told from the end. Also when a post's own
+                page meets a network error or a timeout. An exception of your own
+                session wrapper passes through unchanged as there, except that a
+                ``ValueError`` on a post's own page counts as an unreadable post.
         """
         pass
 
@@ -232,7 +356,11 @@ class BaseBlogScraper(ABC):
             A BlogEntry with full content.
 
         Raises:
-            ValueError: If the blog post is not found.
+            BlogGoneError: If the post was permanently removed (HTTP 404/410).
+            BlogDetailError: If the page could not be read (another HTTP status, or a
+                page without the content element). A subclass of ``ValueError``.
+            ValueError: If the post is not found.
+            aiohttp.ClientError, asyncio.TimeoutError: On a network error or timeout.
         """
         pass
 

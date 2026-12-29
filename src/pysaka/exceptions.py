@@ -14,7 +14,18 @@ class AuthError(SakaError):
 
 
 class ApiError(SakaError):
-    """API request related errors."""
+    """API request related errors.
+
+    Also raised by a token refresh that could not reach the service, got a 5xx
+    (429: ``RateLimitedError``) or got a 200 whose body is not JSON. That is a
+    passing failure to retry later, usually not a lost sign-in.
+
+    Attributes:
+        status_code: The HTTP status of the answer. None when there was no answer
+            (a network error or a timeout, kept as ``__cause__``), when the SDK
+            rejected an answer itself, and for a failed token refresh other than a
+            5xx or a 429.
+    """
 
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
@@ -30,8 +41,8 @@ class RateLimitedError(ApiError):
     Attributes:
         retry_after: Seconds from the ``Retry-After`` header; None when the
             header is absent, not a number, not finite or negative. For a
-            timeline request refused during the 429 cooldown (never sent) it is
-            the remaining cooldown in seconds.
+            timeline request or a token refresh held back by the cooldown after
+            an earlier 429 (never sent) it is the remaining cooldown in seconds.
     """
 
     def __init__(self, message: str, retry_after: Optional[float] = None):
@@ -55,10 +66,12 @@ class SessionExpiredError(AuthError):
 
 class RefreshFailedError(AuthError):
     """
-    Raised when all token refresh attempts have failed unexpectedly.
+    Raised when no token refresh path worked: no refresh credentials are
+    available, or every available path was refused or failed (a failed headless
+    browser included, also when it failed because the machine is offline).
 
-    This indicates a potential bug or unexpected server behavior,
-    as opposed to SessionExpiredError which is an expected scenario.
+    A refresh request that met a network error, a timeout, 429, 5xx or a 200 whose
+    body is not JSON raises ApiError instead.
 
     User message: "Authentication failed unexpectedly. Please log in again to continue using the service."
     Optional: Include "Report issue" action since this is unexpected.

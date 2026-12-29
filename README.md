@@ -159,7 +159,7 @@ The main entry point.
 - `get_member(session, member_id)`: Fetch one member's public profile (works for members no longer in a room's list).
 - `get_account(session)`: Fetch user account information.
 - `get_letters(session, group_id)`: Fetch user's sent letters/cards.
-- `get_past_messages(session, group_id, *, strict=False)`: Fetch historical messages. With `strict=True` it returns `None` when the request failed instead of `[]`.
+- `get_past_messages(session, group_id, *, strict=False)`: Fetch historical messages. With `strict=True` it returns `None` when the server answered 404 or the response has no `messages` list, instead of `[]`. A refused request, a server error or a network error raises `ApiError` either way.
 - `get_subscription_streak(session, group_id)`: Fetch consecutive subscription days.
 - `add_favorite(session, message_id)`: Add a message to favorites.
 - `remove_favorite(session, message_id)`: Remove a message from favorites.
@@ -171,6 +171,7 @@ The main entry point.
 - `TokenManager.save_session(group, access_token, ...)`: Save session credentials to system keyring.
 - `TokenManager.load_session(group)`: Load stored session credentials.
 - `TokenManager.delete_session(group)`: Remove stored credentials.
+- `TokenManager.load_session_strict(group)` / `delete_session_strict(group)`: The same, but a store that cannot be read or refuses the delete raises `CredentialStoreError` instead of looking like "no session".
 
 ### `BrowserAuth`
 Helper for OAuth2 flow.
@@ -186,18 +187,21 @@ Public blog scrapers (no authentication required).
 
 Each scraper provides:
 - `get_members()`: Get dict of member_id -> member_name.
-- `get_blogs(member_id, since_date=None)`: AsyncIterator of BlogEntry objects.
+- `get_blogs(member_id, since_date=None, *, skipped=None)`: AsyncIterator of BlogEntry objects; posts left out are appended to the list `skipped`.
 - `get_blog_detail(blog_id, member_id=None)`: Fetch single blog by ID.
 
 ### Exceptions
 
-- `SakaError`: Base exception for all pysaka errors.
+- `SakaError`: Base exception of pysaka's errors, except `BlogDetailError` and `BlogGoneError` (see below).
 - `AuthError`: Authentication related errors.
-- `ApiError`: API request errors (includes `status_code` attribute).
+- `ApiError`: API request errors (includes `status_code` attribute): every failed or refused request except a 404. Also raised when a token refresh met a network error, a timeout, a 5xx or a 200 whose body is not JSON: retry later, the sign-in is usually not lost.
 - `RateLimitedError`: HTTP 429 from the API; a subclass of `ApiError` with `retry_after` (seconds, or `None`).
 - `SessionExpiredError`: Session invalidated server-side (e.g., logged in from another device).
-- `RefreshFailedError`: All token refresh attempts failed unexpectedly.
-- `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410).
+- `RefreshFailedError`: The token refresh was refused or failed on every available path; log in again.
+- `BlogListError`: A blog or member list could not be read to its end (`reason`: refused, unreadable or network); a subclass of `ApiError`.
+- `BlogDetailError`: The page of one post could not be read; a subclass of `ValueError`.
+- `CredentialStoreError`: A strict credential call could not read or change the store.
+- `BlogGoneError`: Blog post has been permanently removed (HTTP 404/410); a plain `Exception`, not a `SakaError`.
 
 ## Contributing
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for details.
