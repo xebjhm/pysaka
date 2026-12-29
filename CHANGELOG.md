@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `Client.get_messages` no longer refreshes the token and asks again when the
+  first page comes back without data (a 404, for example a closed room, or an
+  empty object). Before, that page started one token refresh and a second
+  request, so a closed room could raise `SessionExpiredError` or
+  `RefreshFailedError` (always `RefreshFailedError` for a client that holds
+  only an access token). The page is asked for once and the result is the one
+  the second request used to give: `[]` with a cursor, `ApiError` without. A
+  page answered with 401 is still refreshed and asked for again.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

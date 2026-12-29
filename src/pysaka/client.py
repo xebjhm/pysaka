@@ -1239,9 +1239,7 @@ class Client:
                 integer ``id`` (nothing usable, so the room is not read as empty).
             RateLimitedError: On HTTP 429 for any page (a subclass of
                 ``ApiError``), instead of returning ``[]`` or a partial list.
-            SessionExpiredError, RefreshFailedError: Auth failures of a page request,
-                and of the token refresh that precedes the one retry of a first
-                page without data (a 404, for example a closed room).
+            SessionExpiredError, RefreshFailedError: Auth failures of a page request.
         """
         all_messages: dict[int, dict[str, Any]] = {}
         refused_ids = 0
@@ -1256,7 +1254,6 @@ class Client:
         need_discover_ts = since_id is not None and since_ts is None
         # No cursor at all: the caller wants the whole timeline.
         full_fetch = since_ts is None and since_id is None
-        first_page_retried = False
 
         try:
             while True:
@@ -1277,9 +1274,6 @@ class Client:
 
                 data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
                 if not data:
-                    if page == 0 and not first_page_retried and await self.refresh_access_token(session):
-                        first_page_retried = True
-                        continue
                     # No data: a 404 (the only failure fetch_json answers with None)
                     # or an empty object.
                     # If we have already collected earlier (newer) pages and have NOT
@@ -1297,12 +1291,7 @@ class Client:
                         # Without a cursor, [] reads as "empty room": a caller checking
                         # the archive against it (room_archive_complete) would pass
                         # vacuously and never re-read the room. Fail closed instead.
-                        logger.warning(
-                            "Timeline first page failed",
-                            group_id=group_id,
-                            reason="no_data",
-                            retried=first_page_retried,
-                        )
+                        logger.warning("Timeline first page failed", group_id=group_id, reason="no_data")
                         raise ApiError(f"Timeline fetch failed for group {group_id} on the first page")
                     break
 

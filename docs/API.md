@@ -174,9 +174,9 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   already-collected messages; or a page that has rows but none with an integer
   `id` (nothing usable, so the room is never read as empty). On HTTP 429 it
   raises `RateLimitedError` instead of returning an empty list. A first page answered
-  with 404 is asked for once more after a token refresh, so `SessionExpiredError` or
-  `RefreshFailedError` from that refresh is raised here too (a client that holds only an
-  access token gets `RefreshFailedError` for a closed room).
+  with 404 is asked for once and starts no token refresh; a page answered with 401 is
+  still asked for again after a refresh, so `SessionExpiredError` and `RefreshFailedError`
+  can come from any page request.
 
 #### `download_file(session, url: str, filepath: Path, timestamp: str = None) -> bool`
 - **url**: Signed media URL. Failure logs carry only its scheme, host, port and path (never the

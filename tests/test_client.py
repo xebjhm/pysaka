@@ -956,16 +956,56 @@ async def test_full_fetch_first_page_failure_raises(client, mock_session):
 
 
 @pytest.mark.asyncio
-async def test_full_fetch_first_page_failure_raises_after_refresh_retry(client, mock_session):
-    """The one refresh-and-retry of the first page is kept; if the retry fails too,
-    the full fetch raises."""
+async def test_full_fetch_first_page_failure_raises_without_refresh_or_retry(client, mock_session):
+    """A first page without data is not asked for again and starts no token refresh,
+    even one that would succeed: the full fetch raises after the one request, and
+    the log line carries the group and the reason only."""
+    from structlog.testing import capture_logs
+
     client.fetch_json = AsyncMock(return_value=None)
     client.refresh_access_token = AsyncMock(return_value=True)
 
+    with capture_logs() as logs, pytest.raises(ApiError, match="on the first page"):
+        await client.get_messages(mock_session, group_id=7)
+    assert client.fetch_json.await_count == 1
+    client.refresh_access_token.assert_not_awaited()
+    (entry,) = [e for e in logs if e["event"] == "Timeline first page failed"]
+    assert entry == {"event": "Timeline first page failed", "log_level": "warning", "group_id": 7, "reason": "no_data"}
+
+
+@pytest.mark.asyncio
+async def test_first_page_404_is_asked_once_and_starts_no_token_refresh(client, mock_session):
+    """Through the real request helper: a first page answered with 404 (for example
+    a closed room) is one GET and nothing else. The client holds only an access
+    token, so a token refresh would raise ``RefreshFailedError``."""
+    mock_session.get.return_value.__aenter__.return_value.status = 404
+
+    assert await client.get_messages(mock_session, group_id=7, since_ts="2026-01-01T00:00:00Z") == []
+    assert mock_session.get.call_count == 1
+
     with pytest.raises(ApiError, match="on the first page"):
         await client.get_messages(mock_session, group_id=7)
-    assert client.fetch_json.await_count == 2
+    assert mock_session.get.call_count == 2
+    mock_session.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_first_page_401_is_still_refreshed_and_asked_again(client, mock_session):
+    """A 401 is the one answer to a page that starts a token refresh (inside the
+    request helper); the page is then asked for once more."""
+    resp_401 = AsyncMock()
+    resp_401.status = 401
+    resp_200 = AsyncMock()
+    resp_200.status = 200
+    resp_200.json.return_value = {"messages": [{"id": 1, "published_at": "2026-01-02T00:00:00Z"}]}
+    mock_session.get.return_value.__aenter__.side_effect = [resp_401, resp_200]
+    client.refresh_access_token = AsyncMock(return_value=True)
+
+    msgs = await client.get_messages(mock_session, group_id=7)
+
+    assert [m["id"] for m in msgs] == [1]
     client.refresh_access_token.assert_awaited_once()
+    assert mock_session.get.call_count == 2
 
 
 @pytest.mark.asyncio
