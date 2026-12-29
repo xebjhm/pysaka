@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import platform
+import threading
 import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -35,6 +36,22 @@ def _service_for(group: str) -> str:
 # Set to "1"/"true"/"yes"/"on" to allow it when no secure backend is available.
 PLAINTEXT_FALLBACK_ENV = "PYSAKA_ALLOW_PLAINTEXT_KEYRING"
 
+# Consecutive failed tests of the default keyring backend in this process (the
+# probe in KeyringStore.__init__). A failed probe adds one, a successful one sets
+# it back to zero. A caller may retry for as long as the OS store is out, so three
+# lines are loud only for the first failure of a run and at debug, with the same
+# text, for the repeats: "Default keyring backend seems broken" (warning), "No
+# secure keyring backend available" (error) and TokenManager's "Keyring
+# initialization failed: no secure backend available" (error). The lines of the
+# opt-in plaintext fallback itself (switched, not found, also failed) are logged at
+# their own level every time. The first success after a run logs
+# "saka.cred.keyring_available_again" with the length of the run. The test of the
+# plaintext fallback itself is not counted, but once that fallback is installed it
+# is the default backend, so the next successful probe ends the run like any other.
+# Guarded by _failed_probes_lock.
+_failed_probes = 0
+_failed_probes_lock = threading.Lock()
+
 
 class NoSecureKeyringError(SakaError):
     """
@@ -48,7 +65,9 @@ class NoSecureKeyringError(SakaError):
     flag or the ``PYSAKA_ALLOW_PLAINTEXT_KEYRING`` environment variable.
     """
 
-    pass
+    # False when the failed backend test behind this error was a repeat in a run of
+    # failures (see _failed_probes): TokenManager then logs its line at debug.
+    _first_in_run = True
 
 
 class CredentialStoreError(SakaError):
@@ -74,6 +93,41 @@ class CredentialStoreError(SakaError):
 def _plaintext_fallback_env_enabled() -> bool:
     """Return True if the plaintext fallback env var opts in to the fallback."""
     return os.getenv(PLAINTEXT_FALLBACK_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _count_failed_probe() -> bool:
+    """Count one failed backend test; return True if it is the first of a run."""
+    global _failed_probes
+    with _failed_probes_lock:
+        _failed_probes += 1
+        return _failed_probes == 1
+
+
+def _reset_failed_probes() -> int:
+    """Set the count of failed backend tests to zero; return the count before that."""
+    global _failed_probes
+    with _failed_probes_lock:
+        failed_attempts = _failed_probes
+        _failed_probes = 0
+        return failed_attempts
+
+
+def _refusal(first_in_run: bool) -> NoSecureKeyringError:
+    """Build the error for a failed backend test without the plaintext opt-in.
+
+    Built here so that no local of ``KeyringStore.__init__`` holds the raised error:
+    that would be a reference cycle (frame, error, traceback) on every failed retry.
+    """
+    error = NoSecureKeyringError(
+        "No secure keyring backend is available (headless/CI/container "
+        "or locked Secret Service). Refusing to store credentials in "
+        "plaintext. To opt in to the insecure plaintext fallback "
+        "(base64+zlib obfuscation, NOT encryption), pass "
+        "allow_plaintext_fallback=True or set the environment variable "
+        f"{PLAINTEXT_FALLBACK_ENV}=1."
+    )
+    error._first_in_run = first_in_run
+    return error
 
 
 def _compress_data(data: str) -> str:
@@ -174,6 +228,13 @@ class KeyringStore(CredentialStore):
 
     def __init__(self, allow_plaintext_fallback: bool = False):
         """
+        Tests the default keyring backend with a write and a delete. The first failure
+        in a row logs "Default keyring backend seems broken" as a warning and, when the
+        fallback is not allowed, "No secure keyring backend available" as an error;
+        repeats log these two lines at debug. The fallback's own lines are logged at
+        their own level every time. A success after failures logs
+        ``saka.cred.keyring_available_again`` (info) with ``failed_attempts``.
+
         Args:
             allow_plaintext_fallback: If True (or the ``PYSAKA_ALLOW_PLAINTEXT_KEYRING``
                 environment variable is set), fall back to the insecure
@@ -198,23 +259,19 @@ class KeyringStore(CredentialStore):
                 keyring.set_password("pysaka_probe", "probe", "ok")
                 keyring.delete_password("pysaka_probe", "probe")
             except Exception as e:
-                logger.warning(f"Default keyring backend seems broken (headless?): {e}")
+                first_in_run = _count_failed_probe()
+                log_broken = logger.warning if first_in_run else logger.debug
+                log_broken(f"Default keyring backend seems broken (headless?): {e}")
 
                 if not allow_plaintext:
                     # Do NOT silently downgrade to plaintext on disk. Refuse to
                     # persist unless the caller opts in explicitly (PY-I7/SEC-3).
-                    logger.error(
+                    log_refused = logger.error if first_in_run else logger.debug
+                    log_refused(
                         "No secure keyring backend available and plaintext fallback "
                         "is not allowed. Credentials will not be written in plaintext."
                     )
-                    raise NoSecureKeyringError(
-                        "No secure keyring backend is available (headless/CI/container "
-                        "or locked Secret Service). Refusing to store credentials in "
-                        "plaintext. To opt in to the insecure plaintext fallback "
-                        "(base64+zlib obfuscation, NOT encryption), pass "
-                        "allow_plaintext_fallback=True or set the environment variable "
-                        f"{PLAINTEXT_FALLBACK_ENV}=1."
-                    ) from e
+                    raise _refusal(first_in_run) from e
 
                 # Opt-in plaintext fallback
                 try:
@@ -243,6 +300,10 @@ class KeyringStore(CredentialStore):
                 except Exception as fallback_error:
                     logger.error(f"Fallback backend also failed: {fallback_error}")
                     raise e from None
+            else:
+                failed_attempts = _reset_failed_probes()
+                if failed_attempts:
+                    logger.info("saka.cred.keyring_available_again", failed_attempts=failed_attempts)
 
             self._keyring = keyring
         except ImportError:
@@ -434,13 +495,20 @@ class TokenManager:
     """
 
     def __init__(self, allow_plaintext_fallback: bool = False):
+        """
+        Args:
+            allow_plaintext_fallback: Passed to :class:`KeyringStore`. When that refuses
+                with :class:`NoSecureKeyringError`, the error is logged at error level for
+                the first failed backend test in a row and at debug for the repeats.
+        """
         try:
             self.store = KeyringStore(allow_plaintext_fallback=allow_plaintext_fallback)
             logger.debug("Using KeyringStore")
-        except NoSecureKeyringError:
+        except NoSecureKeyringError as e:
             # Preserve the clear opt-in guidance instead of wrapping it in a
             # generic message (PY-I7/SEC-3).
-            logger.error("Keyring initialization failed: no secure backend available")
+            log_failed = logger.error if e._first_in_run else logger.debug
+            log_failed("Keyring initialization failed: no secure backend available")
             raise
         except Exception as e:
             logger.error(f"Keyring initialization failed: {e}")

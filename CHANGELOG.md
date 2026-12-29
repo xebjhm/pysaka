@@ -111,6 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request until the wait is over: the server's `Retry-After`, at most
   `REFRESH_429_MAX_COOLDOWN`, or `REFRESH_429_COOLDOWN` when it gives none.
   Keep the credentials and wait `retry_after` seconds.
+- `KeyringStore` and `TokenManager`: while the test of the keyring backend
+  keeps failing, only the first failure in a row logs the "Default keyring
+  backend seems broken" warning and the two "no secure backend" errors; the
+  repeats log the same text at debug, so a caller that retries during an
+  outage no longer fills its log. The first success after such a run logs
+  `saka.cred.keyring_available_again` (info, `failed_attempts`). The
+  plaintext fallback's own lines are logged every time, as before, and what
+  is raised is unchanged.
 
 ### Fixed
 - `SyncManager` no longer replaces a `sync_state.json` it could not read with
