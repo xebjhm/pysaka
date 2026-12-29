@@ -221,9 +221,13 @@ class SakurazakaBlogScraper(BaseBlogScraper):
         FAST: Parses list pages only, NO detail fetches required.
         Use this for sync_blog_metadata() to quickly index blogs.
 
-        A page that answers 200 without any post entry ends the listing (logged as
-        ``blog_list_page_without_entries``). So a page served with 200 that is not a
-        list page (a maintenance page) cannot be told from the end of the list.
+        Two kinds of page that answered 200 end the listing: one without any
+        ``li.box`` element (logged as ``blog_list_page_without_entries``), and one
+        whose boxes hold no new post (logged as
+        ``blog_list_page_without_new_entries``): no box has a post link, or every
+        linked post was already listed or, with ``member_name``, is another member's.
+        So a page served with 200 that is not a list page (a maintenance page)
+        cannot be told from the end of the list.
 
         Args:
             member_id: The member's UUID (ct parameter).
@@ -345,6 +349,13 @@ class SakurazakaBlogScraper(BaseBlogScraper):
                 )
 
             if not found_new:
+                logger.info(
+                    "blog_list_page_without_new_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=len(seen_ids),
+                    method="get_blogs_metadata",
+                )
                 break
 
             page += 1
@@ -373,9 +384,13 @@ class SakurazakaBlogScraper(BaseBlogScraper):
         NOTE: This is SLOW - fetches full detail for each blog.
         For metadata sync, use get_blogs_metadata() instead.
 
-        A page that answers 200 without any post entry ends the listing (logged as
-        ``blog_list_page_without_entries``). So a page served with 200 that is not a
-        list page (a maintenance page) cannot be told from the end of the list.
+        Two kinds of page that answered 200 end the listing: one without any
+        ``li.box`` element (logged as ``blog_list_page_without_entries``), and one
+        whose boxes hold no new post (logged as
+        ``blog_list_page_without_new_entries``): no box has a post link, or every
+        linked post was already listed.
+        So a page served with 200 that is not a list page (a maintenance page)
+        cannot be told from the end of the list.
 
         Args:
             member_id: The member's UUID (ct parameter).
@@ -492,6 +507,13 @@ class SakurazakaBlogScraper(BaseBlogScraper):
                     ) from e
 
             if not found_new:
+                logger.info(
+                    "blog_list_page_without_new_entries",
+                    member_id=member_id,
+                    page=page,
+                    yielded=yielded,
+                    method="get_blogs",
+                )
                 break
 
             page += 1

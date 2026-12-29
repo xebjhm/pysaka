@@ -482,6 +482,38 @@ async def test_page_without_entries_that_ends_a_listing_is_logged(
     assert entry["method"] == method and entry["log_level"] == "info"
 
 
+def _assert_ended_without_new_entries(logs, method):
+    (entry,) = [e for e in logs if e["event"].startswith("blog_list_page_without")]
+    assert entry == {
+        "event": "blog_list_page_without_new_entries",
+        "log_level": "info",
+        "member_id": "40",
+        "page": 1,
+        "yielded": 1,
+        "method": method,
+    }
+
+
+@LISTINGS
+@pytest.mark.parametrize(
+    "last_page", ['<li class="box"><p>メンテナンス中🎉</p></li>', SAKURA_LIST], ids=["no-post-link", "already-listed"]
+)
+async def test_sakurazaka_page_without_a_new_post_that_ends_a_listing_is_logged(method, last_page):
+    details = [_page(SAKURA_DETAIL)] if method == "get_blogs" else []
+    scraper = _scraper(SakurazakaBlogScraper, _page(SAKURA_LIST), *details, _page(last_page))
+    with capture_logs() as logs:
+        assert [e.id async for e in getattr(scraper, method)("40")] == ["200"]
+    _assert_ended_without_new_entries(logs, method)
+
+
+async def test_sakurazaka_page_with_only_other_members_posts_that_ends_a_listing_is_logged():
+    other = '<li class="box"><a href="/s/s46/diary/detail/199"></a><p class="name">架空 花子</p></li>'
+    scraper = _scraper(SakurazakaBlogScraper, _page(SAKURA_LIST), _page(other))
+    with capture_logs() as logs:
+        assert [e.id async for e in scraper.get_blogs_metadata("40", member_name="架空 桜")] == ["200"]
+    _assert_ended_without_new_entries(logs, "get_blogs_metadata")
+
+
 @SITES
 @LISTINGS
 async def test_listing_asks_for_the_next_page_on_each_round(scraper_class, list_page, detail_page, method):
