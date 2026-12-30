@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+### Added
+- `pysaka.MediaRun` (also `pysaka.manager.MediaRun`), the keyword `run=` of
+  `SyncManager.process_media_queue` and `SyncManager.settle_media_run(run)`:
+  a media file that keeps answering 403 can now be given up. Create one
+  `MediaRun()` per `SyncManager` and sync (it takes no arguments; never pass
+  one run to two managers), pass it to every `process_media_queue` call of
+  that sync and settle it once at the end. A file that `sync_member` queued
+  and whose download ended on 403 is held in the run; the settle counts one
+  failed try for it (reason `http_403`, the rule of `given_up_media`: 5
+  tries, 20 hours apart) only when the same run downloaded at least one file
+  and the held file is still missing at the settle. Before, a 403 was never
+  counted, so such a file was asked for at every sync for ever. Without
+  `run=` that is still so, and a run that is not settled counts nothing.
+- `Client.take_unavailable_reason(path, include_conditional=True)` also
+  answers `http_403` after a download whose last answer was 403. Without the
+  keyword the answer is unchanged (`None` after a 403).
+
+### Changed
+- With `run=`, `SyncManager.process_media_queue` calls
+  `Client.take_unavailable_reason(path, include_conditional=True)`. A
+  hand-written stand-in for `Client` that drives a `SyncManager` with a run
+  must accept that keyword. Without `run=` the call is unchanged.
+- `Client.get_messages` no longer refreshes the token and asks again when the
+  first page comes back without data (a 404, for example a closed room, or an
+  empty object). Before, that page started one token refresh and a second
+  request, so a closed room could raise `SessionExpiredError` or
+  `RefreshFailedError` (always `RefreshFailedError` for a client that holds
+  only an access token). The page is asked for once and the result is what
+  the old code gave when the second request came back without data too: `[]`
+  with a cursor, `ApiError` without. (When the second request would have
+  brought rows, the old code returned them.) A page answered with 401 is
+  still refreshed and asked for again.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
@@ -746,7 +781,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure credential storage via system keyring
 - Token refresh without storing plaintext credentials
 
-[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/xebjhm/pysaka/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/xebjhm/pysaka/compare/v0.4.10...v0.5.0
 [0.4.10]: https://github.com/xebjhm/pysaka/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/xebjhm/pysaka/compare/v0.4.8...v0.4.9

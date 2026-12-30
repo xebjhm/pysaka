@@ -2,7 +2,7 @@
 Critical path tests for pysaka library.
 
 Covers edge cases and regression scenarios that protect against:
-- Infinite retry loops in message fetching
+- A second request or a token refresh after a first timeline page without data
 - Path traversal via sanitize_name
 - JWT base64 padding corner cases
 - RefreshFailedError when all fallback plans fail
@@ -61,13 +61,13 @@ def _make_jwt_raw_payload(payload_b64: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. Infinite retry loop fix: get_messages first_page_retried guard
+# 1. get_messages: a page without data is asked for once, without a token refresh
 # ---------------------------------------------------------------------------
 
 
 class TestGetMessagesRetryGuard:
-    """Verify that get_messages retries at most once when the first page
-    returns None (the first_page_retried flag prevents infinite loops)."""
+    """Verify that get_messages neither refreshes the token nor asks again when
+    a page returns None (a 404): one request, so no retry loop is possible."""
 
     @pytest.fixture
     def client(self):
@@ -82,45 +82,47 @@ class TestGetMessagesRetryGuard:
         session.post.return_value.__aexit__.return_value = None
         return session
 
-    async def test_first_page_none_retries_once_then_breaks(self, client, mock_session):
-        """When fetch_json returns None on page 0, refresh is attempted once.
-        After the retry also returns None, the loop must exit (not loop forever).
-        A full fetch (no cursor) then raises instead of returning [], which would
+    async def test_first_page_none_full_fetch_raises_without_refresh(self, client, mock_session):
+        """When fetch_json returns None on page 0, the page is not asked for again
+        and no token refresh is started, even though one would succeed.
+        A full fetch (no cursor) raises instead of returning [], which would
         read as an empty room."""
         # fetch_json always returns None (simulating persistent failure)
         with patch.object(client, "fetch_json", new_callable=AsyncMock, return_value=None) as mock_fetch:
-            # refresh_access_token succeeds (returns True), so the retry fires
+            # refresh_access_token would succeed (returns True) if it were asked
             with patch.object(
                 client, "refresh_access_token", new_callable=AsyncMock, return_value=True
             ) as mock_refresh:
                 with pytest.raises(ApiError):
                     await client.get_messages(mock_session, group_id=1)
 
-        # refresh called exactly once (not in a loop)
-        mock_refresh.assert_called_once()
-        # fetch_json called exactly twice: original + one retry
-        assert mock_fetch.call_count == 2
+        # no token refresh for a page without data
+        mock_refresh.assert_not_called()
+        # fetch_json called exactly once: no second request
+        assert mock_fetch.call_count == 1
 
-    async def test_first_page_none_refresh_fails_exits_immediately(self, client, mock_session):
-        """When fetch_json returns None and refresh also fails, exit immediately."""
+    async def test_first_page_none_with_cursor_returns_empty_without_refresh(self, client, mock_session):
+        """When fetch_json returns None on page 0 of an incremental fetch, exit
+        immediately with []: no token refresh, no second request."""
         with patch.object(client, "fetch_json", new_callable=AsyncMock, return_value=None) as mock_fetch:
+            # refresh_access_token would succeed (returns True) if it were asked
             with patch.object(
-                client, "refresh_access_token", new_callable=AsyncMock, return_value=False
+                client, "refresh_access_token", new_callable=AsyncMock, return_value=True
             ) as mock_refresh:
                 messages = await client.get_messages(mock_session, group_id=1, since_ts="2024-01-01T00:00:00Z")
 
         # Incremental fetch: nothing collected, so [] is safe (no cursor can move).
         assert messages == []
-        mock_refresh.assert_called_once()
-        # Only the original call, no retry since refresh failed
+        mock_refresh.assert_not_called()
+        # Only the original call
         assert mock_fetch.call_count == 1
 
     async def test_first_page_none_no_retry_on_later_pages(self, client, mock_session):
-        """The retry guard only applies to page 0: a LATER page returning None does
-        NOT trigger a refresh. And because stopping there would leave a gap below the
-        pages already collected, get_messages fails closed (raises) rather than
-        returning the partial newest-only set (which would advance the cursor past
-        the un-fetched messages)."""
+        """A LATER page returning None does NOT trigger a refresh either. And because
+        stopping there would leave a gap below the pages already collected,
+        get_messages fails closed (raises) rather than returning the partial
+        newest-only set (which would advance the cursor past the un-fetched
+        messages)."""
         call_count = 0
 
         async def fake_fetch(session, endpoint, params=None):

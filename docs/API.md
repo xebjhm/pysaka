@@ -174,19 +174,23 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   already-collected messages; or a page that has rows but none with an integer
   `id` (nothing usable, so the room is never read as empty). On HTTP 429 it
   raises `RateLimitedError` instead of returning an empty list. A first page answered
-  with 404 is asked for once more after a token refresh, so `SessionExpiredError` or
-  `RefreshFailedError` from that refresh is raised here too (a client that holds only an
-  access token gets `RefreshFailedError` for a closed room).
+  with 404 is asked for once and starts no token refresh; a page answered with 401 is
+  still asked for again after a refresh, so `SessionExpiredError` and `RefreshFailedError`
+  can come from any page request.
 
-#### `download_file(session, url: str, filepath: Path, timestamp: str = None) -> bool`
+#### `download_file(session, url: str, filepath: Path, timestamp: str = None, *, retries: int = 3) -> bool`
 - **url**: Signed media URL. Failure logs carry only its scheme, host, port and path (never the
   query string or `user:password@`).
 - **filepath**: Local destination path.
-- **timestamp**: (Optional) Timestamp metadata.
+- **timestamp**: (Optional) Reserved, not used.
+- **retries**: Most attempts for one file before giving up.
 - **Returns**: `True` if success/exists.
-- **Reason**: `take_unavailable_reason(filepath) -> Optional[str]` tells, once, why the last download to
-  `filepath` can never succeed: `http_404`, `http_410` or the `reason` of a refusal (below). `None`
-  after a success and after a failure that may pass (403, 5xx, a network error, a truncated body).
+- **Reason**: `take_unavailable_reason(filepath, *, include_conditional: bool = False) -> Optional[str]`
+  tells, once, why the last download to `filepath` can never succeed: `http_404`, `http_410` or the
+  `reason` of a refusal (below). `None` after a success and after a failure that may pass (403, 5xx, a
+  network error, a truncated body). With `include_conditional=True` a download whose last answer was
+  403 gives `http_403`. That reason is conditional: it stands for "unavailable" only when another file
+  was downloaded in the same sync (see `settle_media_run`).
 - **Refusals** (return `False`, log `Download refused` with a `reason`, no
   request sent): a URL that `pysaka.net_policy.media_url_refusal` rejects
   (`malformed`, `control_chars`, `non_ascii_host`, `encoded_host`, `scheme`,
@@ -197,6 +201,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `https://`; every request, the first included, is sent with `allow_redirects=False`. A refused
   redirect (`redirect_<reason>`, `redirect_without_location`, `redirect_limit`)
   returns `False` at once, without retries, and leaves no `.part` file.
+
+#### `download_message_media(session, message: dict, output_dir: Path) -> Optional[Path]`
+Download the picture, video or voice file of one message object to
+`<output_dir>/<picture|video|voice>/<message id>.<ext>`. For a whole backup use `SyncManager`.
+- **Returns**: The file's path, or `None` when the message has no media, its `id` is not an integer or the
+  download failed.
 
 #### `get_profile(session) -> Optional[dict]`
 - **Returns**: Dict containing profile info (nickname, etc.), or `None` on HTTP 404.
@@ -328,6 +338,10 @@ See the `ApiError` example below.
 
 #### `get_token_expiry_seconds() -> Optional[int]`
 - **Returns**: Seconds remaining until token expiry (can be negative if expired), or `None` if no token is set.
+
+#### `update_token(new_token: str, new_refresh_token: str = None) -> None` (async)
+Replace the client's access token (and refresh token, when given). With `use_token_storage=True` the new
+sign-in is also saved; a failed save is only logged.
 
 #### `save_session() -> None`
 Manually save current session to storage if configured.
@@ -474,7 +488,7 @@ author (no empty folder). Sync each with `sync_member` so their messages are no 
 - **Raises**: `ApiError` (including `RateLimitedError`), `SessionExpiredError` or
   `RefreshFailedError` from `Client.get_member`; none is cached, so isolate each room in the caller.
 
-#### `backfill_past_messages(session, group: dict, member: dict) -> int`
+#### `backfill_past_messages(session, group: dict, member: dict, media_queue: list = None) -> int`
 Merge the room's pre-subscription messages (`Client.get_past_messages`) into the member's archive
 and download their media. Requires a prior successful `sync_member` for the member. Runs once per
 member: `past_backfilled_at` is set in sync_state only when the request succeeded, no message failed
@@ -482,6 +496,9 @@ to normalize and every queued media file is on disk; otherwise the next call ret
 idempotent). A corrupt-file or count-mismatch recovery in `sync_member` clears the flag, so the
 next call merges the pre-subscription messages again. Never moves the cursor and never fires
 `on_new_messages`. Returns the number of messages added.
+- **media_queue**: (Optional) A caller-owned list. The media items are then appended to it, in the
+  `sync_member` format, instead of being downloaded here, and `past_backfilled_at` waits for
+  `finalize_deferred_media` when something was queued. Call it at most once per member before that.
 - **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. `OSError` (and other
   unexpected errors) after the fetch can propagate too, so wrap the call. These do not raise and
   leave the flag unset: a failed fetch (a warning is logged, returns 0) and, when the member has
@@ -489,7 +506,7 @@ next call merges the pre-subscription messages again. Never moves the cursor and
   untouched; a warning, with the found type for a non-object, is logged; returns 0) or whose write
   failed (logged by the write; returns 0).
 
-#### `sync_letters(session, group: dict, member: dict) -> int`
+#### `sync_letters(session, group: dict, member: dict, media_queue: list = None) -> int`
 Archive the account's sent letters to this member into `<member_dir>/letters.json` and each
 letter-card image into `<member_dir>/letters/<id>.<ext>`. `client_token` is never stored. Works for
 expired subscriptions (the server still returns their letters). Uses its own cursor
@@ -513,6 +530,10 @@ folder left under an old room name and a member folder left under an old member 
 with their `media_file` paths rewritten (as `sync_member` does), so letters and messages share one
 folder.
 
+With a `media_queue` list, letter-card images that are not on disk yet are appended to it instead of being
+downloaded here, and the cursor then waits for `finalize_deferred_media`. Call it at most once per member
+before that.
+
 `letters.json` shape, sorted by `created_at`:
 `{"version": 1, "letters": [{"id", "member_id", "text", "created_at", "updated_at", "is_favorite",
 "image_file", "width", "height"}]}`. `image_file` is relative to the member dir
@@ -525,6 +546,14 @@ missing file).
   and error type is logged and 0 returned, nothing is written and the letters cursor is untouched.
   `OSError` from file I/O after the fetch can propagate (like `backfill_past_messages`), so callers
   should wrap the call.
+
+#### `finalize_deferred_media() -> dict`
+Complete the `backfill_past_messages` and `sync_letters` calls that were given a `media_queue`. Call it after
+`process_media_queue` has worked through that queue. It sets `past_backfilled_at` or moves the letters cursor
+only where every queued file is on disk; the rest is tried again by the next sync. The waiting entries are
+kept in memory only, so a run that never calls it leaves them for the next sync.
+- **Returns**: `{"backfill_marked", "letters_marked", "still_pending", "saved"}`: three counts, and whether
+  `sync_state.json` was saved (`True` also when nothing had to be saved).
 
 #### `archive_account_profile(session) -> dict`
 Archive the account's own nickname and avatar for this service. Writes
@@ -547,7 +576,7 @@ Not called by `sync_member`; call it once per service.
   logged by `Client.download_file` with the URL's scheme, host, port and path (query string and any
   `user:password@` redacted).
 
-#### `process_media_queue(session, queue: list, concurrency: int = 5, progress_callback = None, item_callback = None) -> dict[Path, dict[int, dict]]`
+#### `process_media_queue(session, queue: list, concurrency: int = 5, progress_callback = None, item_callback = None, *, run: MediaRun = None) -> dict[Path, dict[int, dict]]`
 Download every media item in `queue` and extract media metadata.
 - **queue**: A list of media descriptor **dicts**, each with keys `url`, `path`
   (`Path`), `timestamp`, `message_id`, `media_type`, and `member_dir` (`Path`).
@@ -564,21 +593,61 @@ Download every media item in `queue` and extract media metadata.
   never stops the queue.
 - **concurrency**: Deprecated and ignored — concurrency is governed by the
   caller's session/pool wrapper.
+- **run**: Optional `pysaka.MediaRun` of the sync this call belongs to; pass the
+  same object to every call of one sync of this manager. Without it a file whose download ended on 403 is
+  never counted. With it, such a file (when `sync_member` queued it) is held in the run,
+  every file the call downloaded is counted there (one that was already on disk is not),
+  and `settle_media_run` decides.
 - **Returns**: A dict mapping each `member_dir` (`Path`) to
   `{message_id: metadata}`, where `metadata` may contain `width`, `height`,
   `media_duration`, and `is_muted`. Feed the per-member slice to
   `update_message_metadata` to persist it.
+
+#### `MediaRun()` and `settle_media_run(run: MediaRun) -> dict`
+A file that keeps answering 403 is counted towards "given up" only in a sync that
+downloaded at least one file: a 403 alone does not tell a file that is gone from a
+refusal that would meet every file. One `process_media_queue` call cannot know what the
+other calls of the same sync downloaded, so the caller holds that state. `MediaRun()`
+takes no arguments; `fetched` and `held` are filled by the manager.
+
+```python
+from pysaka import MediaRun
+
+run = MediaRun()                                    # one per SyncManager and sync
+for chunk in chunks:
+    await manager.process_media_queue(session, chunk, run=run)
+manager.settle_media_run(run)                       # once, after the last call
+```
+
+- `settle_media_run` counts one failed try (reason `http_403`) for each held file that
+  is still missing when the run downloaded at least one file, by the rule of
+  `given_up_media` (5 tries, 20 hours apart), saves `sync_state.json` when a try was
+  counted, empties the run and logs `Media run settled` (`held`, `fetched`, `counted`).
+  A held file that is on disk by the settle (another queue item of the run fetched it)
+  is not counted; `held` in the answer still includes it. When the run downloaded
+  nothing, nothing is counted.
+- **Returns**: `{"held": n, "fetched": n, "counted": n}`.
+- A run that is never settled counts nothing: the files are asked for again at the next
+  sync, as without `run`. Nothing of a run is kept by the manager, so a sync that stops
+  early only has to drop the object. Use a new object for every sync of every
+  `SyncManager`: a run that two managers shared would let a download of one speak for a
+  403 of the other, and the settle would count the other's held items in this manager's
+  state.
+- It changes and saves the sync state: call it from the event loop, not from a worker
+  thread.
 
 #### `given_up_media() -> list[dict]`
 Media files `sync_member` no longer asks for, and that are still missing. A missing file normally holds
 the member's cursor back, so that it is asked for again at every sync. After
 `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) failed tries, each at least `MEDIA_GIVE_UP_INTERVAL` (20 hours)
 after the last counted one and answered with 404, 410 or a refused URL, the file is given up (warning
-`Media given up`), and the cursor moves on at the next sync. Other failures never count.
+`Media given up`), and the cursor moves on at the next sync. A try answered with 403 counts only
+through a settled `MediaRun` whose sync downloaded at least one file (see `settle_media_run`). Other
+failures never count.
 - The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing
   and `reconcile_member_media` still tries it. A file given up for its URL is queued again when the
-  message comes back with an acceptable one; a file given up for a 404, a 410 or a refused redirect is
-  not. A force resync (deleting `sync_state.json`) starts over.
+  message comes back with an acceptable one; a file given up for a 404, a 410, a 403 or a refused
+  redirect is not. A force resync (deleting `sync_state.json`) starts over.
 - When `sync_state_problem` is `"unreadable"` the state was not loaded and this list is empty: check
   that first.
 - **Returns**: One dict per file: `group_id`, `member_id`, `message_id`, `media_type`, `timestamp`,
@@ -836,6 +905,11 @@ All scrapers implement:
 - **Returns**: List of `MemberInfo` (id, name, thumbnail_url) for active members. Unlike `get_members`, a
   page the site refused is only logged, so the list can be empty or partial; network errors and timeouts
   propagate as `aiohttp.ClientError` / `asyncio.TimeoutError`.
+
+##### `get_member_birthdays() -> dict[str, str]`
+- **Returns**: Dictionary mapping each member's name, exactly as the site writes it, to `"YYYY-MM-DD"`.
+  Members whose birthday could not be read are left out. A failed request does not raise: the result is then
+  empty (warning `birthdays_unavailable`). Nogizaka's site has been seen answering without data.
 
 ##### `get_blogs_metadata(member_id: str, since_date: datetime = None, max_pages: int = 3, member_name: str = None) -> AsyncIterator[BlogEntry]`
 Fast metadata-only listing (parses list pages only, **no** detail fetches).

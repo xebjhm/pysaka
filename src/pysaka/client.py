@@ -337,7 +337,7 @@ class Client:
         self._timeline_short_circuited = 0
         self.timeline_min_interval = timeline_min_interval
 
-        # Destination -> why its last download can never succeed (take_unavailable_reason).
+        # Destination -> the reason its last download left for take_unavailable_reason.
         self._unavailable_media: dict[Path, str] = {}
 
         # Platform profile: "web" (default) mimics the browser client;
@@ -1239,9 +1239,7 @@ class Client:
                 integer ``id`` (nothing usable, so the room is not read as empty).
             RateLimitedError: On HTTP 429 for any page (a subclass of
                 ``ApiError``), instead of returning ``[]`` or a partial list.
-            SessionExpiredError, RefreshFailedError: Auth failures of a page request,
-                and of the token refresh that precedes the one retry of a first
-                page without data (a 404, for example a closed room).
+            SessionExpiredError, RefreshFailedError: Auth failures of a page request.
         """
         all_messages: dict[int, dict[str, Any]] = {}
         refused_ids = 0
@@ -1256,7 +1254,6 @@ class Client:
         need_discover_ts = since_id is not None and since_ts is None
         # No cursor at all: the caller wants the whole timeline.
         full_fetch = since_ts is None and since_id is None
-        first_page_retried = False
 
         try:
             while True:
@@ -1277,9 +1274,6 @@ class Client:
 
                 data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
                 if not data:
-                    if page == 0 and not first_page_retried and await self.refresh_access_token(session):
-                        first_page_retried = True
-                        continue
                     # No data: a 404 (the only failure fetch_json answers with None)
                     # or an empty object.
                     # If we have already collected earlier (newer) pages and have NOT
@@ -1297,12 +1291,7 @@ class Client:
                         # Without a cursor, [] reads as "empty room": a caller checking
                         # the archive against it (room_archive_complete) would pass
                         # vacuously and never re-read the room. Fail closed instead.
-                        logger.warning(
-                            "Timeline first page failed",
-                            group_id=group_id,
-                            reason="no_data",
-                            retried=first_page_retried,
-                        )
+                        logger.warning("Timeline first page failed", group_id=group_id, reason="no_data")
                         raise ApiError(f"Timeline fetch failed for group {group_id} on the first page")
                     break
 
@@ -1528,7 +1517,8 @@ class Client:
         Returns:
             True if a non-empty file exists at ``filepath`` afterward, else False.
             When the last answer said the file does not exist (404, 410) or the
-            URL was refused, :meth:`take_unavailable_reason` tells which.
+            URL was refused, :meth:`take_unavailable_reason` tells which; it
+            tells a last answer of 403 only when asked for it.
         """
         self._unavailable_media.pop(filepath, None)
         if not url:
@@ -1586,18 +1576,27 @@ class Client:
         # error_type only ever holds an exception type; other failures are a reason.
         detail = {"error_type": last_err} if last_err_is_type else {"reason": last_err}
         logger.error("Download ultimately failed", url=safe_url, **detail)
-        if last_err in ("status 404", "status 410"):
+        if last_err in ("status 403", "status 404", "status 410"):
             self._unavailable_media[filepath] = last_err.replace("status ", "http_")
         return False
 
-    def take_unavailable_reason(self, filepath: Path) -> Optional[str]:
+    def take_unavailable_reason(self, filepath: Path, *, include_conditional: bool = False) -> Optional[str]:
         """Why the last :meth:`download_file` to ``filepath`` can never succeed, else None.
 
         ``http_404`` or ``http_410``, or the ``reason`` code of ``Download refused``.
         None after a success and after a failure that may pass (network error, 5xx,
         403, a truncated body). The answer is forgotten once taken.
+
+        With ``include_conditional=True`` a download whose last answer was 403 gives
+        ``http_403``. That reason is conditional: a 403 alone does not tell a file
+        that is gone from a refusal that would meet every file, so it stands for
+        "unavailable" only when another file was fetched in the same run (see
+        :meth:`SyncManager.settle_media_run`).
         """
-        return self._unavailable_media.pop(filepath, None)
+        reason = self._unavailable_media.pop(filepath, None)
+        if reason == "http_403" and not include_conditional:
+            return None
+        return reason
 
     async def download_message_media(
         self, session: aiohttp.ClientSession, message: dict[str, Any], output_dir: Path
