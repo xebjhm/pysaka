@@ -18,6 +18,9 @@ MEDIA_DOWNLOAD_CONCURRENCY_INCREMENTAL = 5  # Incremental: gentle on server
 # member's cursor back until this many failed tries were counted; then it is given up
 # (SyncManager.given_up_media). A try counts only when the last counted one is at least
 # this many seconds old: a little under a day, so that one sync a day counts every time.
+# A file answered with 403 is counted by the same rule, but only for a sync that fetched
+# at least one file and settled its run (pysaka.manager.MediaRun,
+# SyncManager.settle_media_run).
 MEDIA_GIVE_UP_TRIES = 5
 MEDIA_GIVE_UP_INTERVAL = 20 * 3600.0
 

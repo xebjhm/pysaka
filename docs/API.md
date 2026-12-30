@@ -174,9 +174,9 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   already-collected messages; or a page that has rows but none with an integer
   `id` (nothing usable, so the room is never read as empty). On HTTP 429 it
   raises `RateLimitedError` instead of returning an empty list. A first page answered
-  with 404 is asked for once more after a token refresh, so `SessionExpiredError` or
-  `RefreshFailedError` from that refresh is raised here too (a client that holds only an
-  access token gets `RefreshFailedError` for a closed room).
+  with 404 is asked for once and starts no token refresh; a page answered with 401 is
+  still asked for again after a refresh, so `SessionExpiredError` and `RefreshFailedError`
+  can come from any page request.
 
 #### `download_file(session, url: str, filepath: Path, timestamp: str = None, *, retries: int = 3) -> bool`
 - **url**: Signed media URL. Failure logs carry only its scheme, host, port and path (never the
@@ -185,9 +185,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 - **timestamp**: (Optional) Reserved, not used.
 - **retries**: Most attempts for one file before giving up.
 - **Returns**: `True` if success/exists.
-- **Reason**: `take_unavailable_reason(filepath) -> Optional[str]` tells, once, why the last download to
-  `filepath` can never succeed: `http_404`, `http_410` or the `reason` of a refusal (below). `None`
-  after a success and after a failure that may pass (403, 5xx, a network error, a truncated body).
+- **Reason**: `take_unavailable_reason(filepath, *, include_conditional: bool = False) -> Optional[str]`
+  tells, once, why the last download to `filepath` can never succeed: `http_404`, `http_410` or the
+  `reason` of a refusal (below). `None` after a success and after a failure that may pass (403, 5xx, a
+  network error, a truncated body). With `include_conditional=True` a download whose last answer was
+  403 gives `http_403`. That reason is conditional: it stands for "unavailable" only when another file
+  was downloaded in the same sync (see `settle_media_run`).
 - **Refusals** (return `False`, log `Download refused` with a `reason`, no
   request sent): a URL that `pysaka.net_policy.media_url_refusal` rejects
   (`malformed`, `control_chars`, `non_ascii_host`, `encoded_host`, `scheme`,
@@ -573,7 +576,7 @@ Not called by `sync_member`; call it once per service.
   logged by `Client.download_file` with the URL's scheme, host, port and path (query string and any
   `user:password@` redacted).
 
-#### `process_media_queue(session, queue: list, concurrency: int = 5, progress_callback = None, item_callback = None) -> dict[Path, dict[int, dict]]`
+#### `process_media_queue(session, queue: list, concurrency: int = 5, progress_callback = None, item_callback = None, *, run: MediaRun = None) -> dict[Path, dict[int, dict]]`
 Download every media item in `queue` and extract media metadata.
 - **queue**: A list of media descriptor **dicts**, each with keys `url`, `path`
   (`Path`), `timestamp`, `message_id`, `media_type`, and `member_dir` (`Path`).
@@ -590,21 +593,61 @@ Download every media item in `queue` and extract media metadata.
   never stops the queue.
 - **concurrency**: Deprecated and ignored — concurrency is governed by the
   caller's session/pool wrapper.
+- **run**: Optional `pysaka.MediaRun` of the sync this call belongs to; pass the
+  same object to every call of one sync of this manager. Without it a file whose download ended on 403 is
+  never counted. With it, such a file (when `sync_member` queued it) is held in the run,
+  every file the call downloaded is counted there (one that was already on disk is not),
+  and `settle_media_run` decides.
 - **Returns**: A dict mapping each `member_dir` (`Path`) to
   `{message_id: metadata}`, where `metadata` may contain `width`, `height`,
   `media_duration`, and `is_muted`. Feed the per-member slice to
   `update_message_metadata` to persist it.
+
+#### `MediaRun()` and `settle_media_run(run: MediaRun) -> dict`
+A file that keeps answering 403 is counted towards "given up" only in a sync that
+downloaded at least one file: a 403 alone does not tell a file that is gone from a
+refusal that would meet every file. One `process_media_queue` call cannot know what the
+other calls of the same sync downloaded, so the caller holds that state. `MediaRun()`
+takes no arguments; `fetched` and `held` are filled by the manager.
+
+```python
+from pysaka import MediaRun
+
+run = MediaRun()                                    # one per SyncManager and sync
+for chunk in chunks:
+    await manager.process_media_queue(session, chunk, run=run)
+manager.settle_media_run(run)                       # once, after the last call
+```
+
+- `settle_media_run` counts one failed try (reason `http_403`) for each held file that
+  is still missing when the run downloaded at least one file, by the rule of
+  `given_up_media` (5 tries, 20 hours apart), saves `sync_state.json` when a try was
+  counted, empties the run and logs `Media run settled` (`held`, `fetched`, `counted`).
+  A held file that is on disk by the settle (another queue item of the run fetched it)
+  is not counted; `held` in the answer still includes it. When the run downloaded
+  nothing, nothing is counted.
+- **Returns**: `{"held": n, "fetched": n, "counted": n}`.
+- A run that is never settled counts nothing: the files are asked for again at the next
+  sync, as without `run`. Nothing of a run is kept by the manager, so a sync that stops
+  early only has to drop the object. Use a new object for every sync of every
+  `SyncManager`: a run that two managers shared would let a download of one speak for a
+  403 of the other, and the settle would count the other's held items in this manager's
+  state.
+- It changes and saves the sync state: call it from the event loop, not from a worker
+  thread.
 
 #### `given_up_media() -> list[dict]`
 Media files `sync_member` no longer asks for, and that are still missing. A missing file normally holds
 the member's cursor back, so that it is asked for again at every sync. After
 `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) failed tries, each at least `MEDIA_GIVE_UP_INTERVAL` (20 hours)
 after the last counted one and answered with 404, 410 or a refused URL, the file is given up (warning
-`Media given up`), and the cursor moves on at the next sync. Other failures never count.
+`Media given up`), and the cursor moves on at the next sync. A try answered with 403 counts only
+through a settled `MediaRun` whose sync downloaded at least one file (see `settle_media_run`). Other
+failures never count.
 - The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing
   and `reconcile_member_media` still tries it. A file given up for its URL is queued again when the
-  message comes back with an acceptable one; a file given up for a 404, a 410 or a refused redirect is
-  not. A force resync (deleting `sync_state.json`) starts over.
+  message comes back with an acceptable one; a file given up for a 404, a 410, a 403 or a refused
+  redirect is not. A force resync (deleting `sync_state.json`) starts over.
 - When `sync_state_problem` is `"unreadable"` the state was not loaded and this list is empty: check
   that first.
 - **Returns**: One dict per file: `group_id`, `member_id`, `message_id`, `media_type`, `timestamp`,
