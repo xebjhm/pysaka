@@ -17,8 +17,7 @@ Handles interactive login via Playwright.
 - **channel**: System browser channel (e.g., `'msedge'`, `'chrome'`).
 - **Returns**: A `LoginCredentials` dict with `access_token`, `refresh_token`
   (`None` for web-only logins that never returned one), `cookies`, `app_id`,
-  `user_agent`; or `None` if login failed. `refresh_token` is the only path to
-  mobile-mode (`platform="android"`) token refresh.
+  `user_agent`; or `None` if login failed.
 
 #### `refresh_token_headless(group: Group, auth_dir: Union[str, Path], auto_install: bool = True, channel: str = None) -> Optional[LoginCredentials]`
 Silently refresh an access token via a headless persistent context (no user
@@ -67,19 +66,16 @@ without the expected list for the methods that read a named list (`get_news`, `g
 so `[]` does not prove a 404.
 `post_json`, `delete_json`, `add_favorite` and `remove_favorite` follow the same rules.
 
-#### `__init__(group: Union[Group, str] = Group.HINATAZAKA46, access_token: str = None, refresh_token: str = None, cookies: dict = None, app_id: str = None, user_agent: str = None, auth_dir: Union[str, Path] = None, use_token_storage: bool = False, platform: str = "web", timeline_min_interval: float = 0.0)`
+#### `__init__(group: Union[Group, str] = Group.HINATAZAKA46, access_token: str = None, refresh_token: str = None, cookies: dict = None, app_id: str = None, user_agent: str = None, auth_dir: Union[str, Path] = None, use_token_storage: bool = False, timeline_min_interval: float = 0.0)`
 - **group**: Target group, enum or string (default `Group.HINATAZAKA46`).
 - **access_token** / **refresh_token** / **cookies**: Credentials from
   `BrowserAuth.login`. `cookies` are required for the web-session refresh path.
 - **app_id**: `X-Talk-App-ID` header value (defaults to the group config).
-- **user_agent**: `User-Agent` header value (defaults to the platform profile).
+- **user_agent**: `User-Agent` header value (defaults to a browser User-Agent).
 - **auth_dir**: Persistent browser-profile directory used by the Plan-C headless
   refresh (`refresh_token_headless`) when cookie/refresh-token refresh fails.
 - **use_token_storage**: If `True`, attempts to auto-load credentials from the
   system keyring (or opt-in file fallback).
-- **platform**: Request profile — `"web"` (default, browser-like) or `"android"`
-  (Flutter app: Dart UA, per-group mobile host, `x-talk-app-platform=android`).
-  Android mode refreshes via `refresh_token` only (never web cookies).
 - **timeline_min_interval**: Minimum seconds between the starts of two
   `/groups/{id}/timeline` requests made through this client (default `0.0` = off).
   Also available as the settable attribute `Client.timeline_min_interval`; see

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- **Breaking:** the `platform` argument of `Client` and its `"android"` request
+  profile, together with the `platform` attribute and the `mobile_api_base`
+  entries of `GROUP_CONFIG`. The client now always talks to the web API with the
+  web headers, which is what `platform="web"` (the default) already did. Code
+  that passed `platform=` must drop the argument.
+
+### Changed
+- The source distribution no longer contains `docs/`, `tests/`, `scripts/` or
+  the repository's tooling files; it holds the package, the README, the
+  changelog and the licence.
+
 ## [0.5.1] - 2026-12-30
 
 ### Added

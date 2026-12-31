@@ -49,6 +49,15 @@ Issues = "https://github.com/xebjhm/pysaka/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/pysaka"]
 
+[tool.hatch.build.targets.sdist]
+# Only what a build of the package needs: no docs, tests or repository tooling.
+include = [
+  "/src/pysaka",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
