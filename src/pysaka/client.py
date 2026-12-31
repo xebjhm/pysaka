@@ -202,7 +202,6 @@ GROUP_CONFIG = {
         "auth_url": "https://message.hinatazaka46.com/",
         "display_name": "日向坂46",
         "organization_id": 1,
-        "mobile_api_base": "https://api.kh.glastonr.net/v2",
     },
     Group.NOGIZAKA46: {
         "api_base": "https://api.message.nogizaka46.com/v2",
@@ -210,7 +209,6 @@ GROUP_CONFIG = {
         "auth_url": "https://message.nogizaka46.com/",
         "display_name": "乃木坂46",
         "organization_id": 1,
-        "mobile_api_base": "https://api.n46.glastonr.net/v2",
     },
     Group.SAKURAZAKA46: {
         "api_base": "https://api.message.sakurazaka46.com/v2",
@@ -218,7 +216,6 @@ GROUP_CONFIG = {
         "auth_url": "https://message.sakurazaka46.com/",
         "display_name": "櫻坂46",
         "organization_id": 1,
-        "mobile_api_base": "https://api.s46.glastonr.net/v2",
     },
     Group.YODEL: {
         "api_base": "https://api.service.yodel-app.com/v2",
@@ -226,7 +223,6 @@ GROUP_CONFIG = {
         "auth_url": "https://service.yodel-app.com/",
         "display_name": "Yodel",
         "organization_id": None,
-        "mobile_api_base": None,
     },
 }
 
@@ -260,7 +256,6 @@ class Client:
         user_agent: Optional[str] = None,
         auth_dir: Optional[Union[str, Path]] = None,
         use_token_storage: bool = False,
-        platform: str = "web",
         timeline_min_interval: float = 0.0,
     ):
         """
@@ -272,10 +267,8 @@ class Client:
             refresh_token: The Refresh token (if available).
             cookies: Dictionary of browser cookies ("key": "value"), required for refreshing access tokens.
             app_id: The X-Talk-App-ID header value (optional, defaults to group config).
-            user_agent: The User-Agent header value (optional, defaults to hardcoded).
+            user_agent: The User-Agent header value (optional, defaults to a browser User-Agent).
             use_token_storage: If True, attempts to load/save credentials using system keyring (or file fallback).
-            platform: Request profile — "web" (default, browser-like) or "android"
-                (Flutter app: Dart UA, mobile host, x-talk-app-platform=android).
             timeline_min_interval: Minimum seconds between the starts of two
                 ``/groups/{id}/timeline`` requests made through this client
                 (default 0.0 = no pacing). See the ``timeline_min_interval`` property.
@@ -340,31 +333,12 @@ class Client:
         # Destination -> the reason its last download left for take_unavailable_reason.
         self._unavailable_media: dict[Path, str] = {}
 
-        # Platform profile: "web" (default) mimics the browser client;
-        # "android" mimics the Flutter/Dart app (different UA, host, headers).
-        if platform not in ("web", "android"):
-            logger.warning(f"Unknown platform '{platform}', defaulting to 'web'.")
-            platform = "web"
-        self.platform = platform
-
         self.app_id = app_id or self.config["app_id"]
 
-        # Host: android uses the per-group mobile host when known, else the web host.
         self.api_base = self.config["api_base"]
-        if self.platform == "android":
-            mobile_base = self.config.get("mobile_api_base")
-            if mobile_base:
-                self.api_base = mobile_base
-            else:
-                logger.info(f"No mobile_api_base for {self.group.value}; using web host in android mode.")
 
-        # User-Agent: explicit override wins; else platform default.
-        if user_agent:
-            self.user_agent = user_agent
-        elif self.platform == "android":
-            self.user_agent = "Dart/3.7 (dart:io)"
-        else:
-            self.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        # User-Agent: an explicit override wins over the default.
+        self.user_agent = user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
         self.headers = self._build_headers()
         if self.access_token:
@@ -503,27 +477,17 @@ class Client:
         return err
 
     def _build_headers(self) -> dict[str, str]:
-        """Build request headers for the active platform profile.
-
-        web:     mimics the official browser client (origin/referer, Mozilla UA).
-        android: mimics the Flutter app (Dart UA, x-talk-app-platform=android,
-                 no origin/referer, JP-first accept-language).
-        """
-        headers = {
+        """Build the request headers of the web client (origin, referer, browser User-Agent)."""
+        return {
             "x-talk-app-id": self.app_id,
             "user-agent": self.user_agent,
             "content-type": "application/json",
             "accept": "application/json",
+            "x-talk-app-platform": "web",
+            "origin": self.config["auth_url"].rstrip("/"),
+            "referer": self.config["auth_url"],
+            "accept-language": "ja,en-US;q=0.9,en;q=0.8",
         }
-        if self.platform == "android":
-            headers["x-talk-app-platform"] = "android"
-            headers["accept-language"] = "ja-JP;q=1.0,en-US;q=0.9"
-        else:
-            headers["x-talk-app-platform"] = "web"
-            headers["origin"] = self.config["auth_url"].rstrip("/")
-            headers["referer"] = self.config["auth_url"]
-            headers["accept-language"] = "ja,en-US;q=0.9,en;q=0.8"
-        return headers
 
     async def update_token(self, new_token: str, new_refresh_token: Optional[str] = None) -> None:
         """
@@ -801,9 +765,7 @@ class Client:
         has_auth_dir = bool(self.auth_dir and self.auth_dir.exists())
         cookie_keys = list(self.cookies.keys()) if self.cookies else []
 
-        # Cookies are a WEB-only refresh credential. In android mode we never send web
-        # session cookies (absolute fingerprint purity), so treat them as unusable here.
-        cookies_usable = bool(self.cookies) and self.platform == "web"
+        cookies_usable = bool(self.cookies)
 
         logger.info(
             "Token refresh attempt starting",
@@ -832,8 +794,8 @@ class Client:
         refresh_headers = self.headers.copy()
         refresh_headers.pop("Authorization", None)
 
-        # 1. Plan A — refresh_token grant. Used by mobile/android mode, and now also by
-        # web sessions when the /signin response carried a refresh_token (captured at login).
+        # 1. Plan A — refresh_token grant, when the /signin response carried a
+        # refresh_token (captured at login).
         if self.refresh_token:
             logger.debug("Attempting refresh using refresh_token...")
             sent.append(_refresh_key(self.group.value, self.refresh_token))
@@ -868,7 +830,7 @@ class Client:
         # Set when the session was reported ended but the browser still gets one try.
         session_ended: Optional[SessionExpiredError] = None
 
-        # 2. Try cookies (Web Session) if available — WEB platform only (purity)
+        # 2. Try cookies (Web Session) if available
         if cookies_usable:
             logger.debug(
                 "Attempting cookie-based refresh (Plan B)",
@@ -1686,7 +1648,7 @@ class Client:
             ApiError: On a refused request, a server error (5xx) or a network error.
             SessionExpiredError, RefreshFailedError: auth failures (from ``fetch_json``).
         """
-        params = {"platform": self.platform, "count": count}
+        params = {"platform": "web", "count": count}
         data = await self.fetch_json(session, "/announcements", params)
         if data and "announcements" in data:
             return data["announcements"]
