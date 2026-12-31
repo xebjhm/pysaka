@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pysaka"
-version = "0.5.1"
+version = "0.5.2"
 description = "Async Python client for Sakamichi Group Message API (Nogizaka46, Sakurazaka46, Hinatazaka46)"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -48,6 +48,15 @@ Issues = "https://github.com/xebjhm/pysaka/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/pysaka"]
+
+[tool.hatch.build.targets.sdist]
+# Only what a build of the package needs: no docs, tests or repository tooling.
+include = [
+  "/src/pysaka",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/LICENSE",
+]
 
 [dependency-groups]
 dev = [
