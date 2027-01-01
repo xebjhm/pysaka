@@ -24,6 +24,12 @@ MEDIA_DOWNLOAD_CONCURRENCY_INCREMENTAL = 5  # Incremental: gentle on server
 MEDIA_GIVE_UP_TRIES = 5
 MEDIA_GIVE_UP_INTERVAL = 20 * 3600.0
 
+# ``Client.get_messages``: tries in total for one timeline page that fails with a network
+# error, a timeout or a 5xx, and the seconds waited before a retry, multiplied by the
+# number of the failed try.
+TIMELINE_PAGE_RETRIES = 3
+TIMELINE_PAGE_RETRY_DELAY = 2.0
+
 
 # =============================================================================
 # Blog Sync Configuration (re-exported from blog.config for convenience)

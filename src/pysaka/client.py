@@ -18,6 +18,7 @@ import aiofiles
 import aiohttp
 import structlog
 
+from .config import TIMELINE_PAGE_RETRIES, TIMELINE_PAGE_RETRY_DELAY
 from .credentials import get_token_manager
 from .exceptions import (
     ApiError,
@@ -1196,8 +1197,15 @@ class Client:
             returned row's ``id`` is an ``int``. The page's oldest timestamp
             (progress callback, cursor stop) is read from its last kept row.
 
+        A page request that fails with a network error, a timeout or a 5xx is sent
+        again, up to ``TIMELINE_PAGE_RETRIES`` tries in total, after
+        ``TIMELINE_PAGE_RETRY_DELAY`` seconds times the number of the failed try
+        (one ``timeline_page_retry`` warning each). This includes such a failure of
+        the token refresh a 401 triggered. The ``order=asc`` probe is not retried.
+
         Raises:
-            ApiError: If a page request fails (see ``fetch_json``), whatever the
+            ApiError: If a page request fails (see ``fetch_json``; for the failures
+                above, on its last try), whatever the
                 cursor. Also if pagination stops in a way that could hide unfetched
                 messages — a page answered with 404 or an empty page carrying a
                 continuation after earlier pages were collected; on a full fetch
@@ -1244,7 +1252,27 @@ class Client:
                 if max_id and page == 0 and not current_continuation:
                     params["max_id"] = max_id
 
-                data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
+                attempt = 1
+                while True:
+                    try:
+                        data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
+                        break
+                    except ApiError as e:
+                        # Only failures that may pass on their own: a 5xx, or no answer
+                        # (network error, timeout). A 429 and a refusal are final.
+                        passing = (e.status_code is not None and e.status_code >= 500) or isinstance(
+                            e.__cause__, (aiohttp.ClientError, asyncio.TimeoutError)
+                        )
+                        if not passing or attempt >= TIMELINE_PAGE_RETRIES:
+                            raise
+                        logger.warning(
+                            "timeline_page_retry",
+                            group_id=group_id,
+                            attempt=attempt,
+                            error_type=type(e.__cause__ or e).__name__,
+                        )
+                        await asyncio.sleep(TIMELINE_PAGE_RETRY_DELAY * attempt)
+                        attempt += 1
                 if not data:
                     # No data: a 404 (the only failure fetch_json answers with None)
                     # or an empty object.

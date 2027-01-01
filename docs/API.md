@@ -159,8 +159,15 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   the timeline when the room's first message (an `order=asc` probe) has the
   smallest id among the collected messages; merely being collected is not
   enough.
-- **Raises**: `ApiError` if a page request fails (with or without a cursor; see "Errors of the
-  GET methods"), or if pagination stops in a way that could hide unfetched
+- **Retries**: A page request that fails with a network error, a timeout or a 5xx is sent again,
+  up to `pysaka.config.TIMELINE_PAGE_RETRIES` (`3`) tries in total, after
+  `pysaka.config.TIMELINE_PAGE_RETRY_DELAY` (`2.0`) seconds times the number of the failed try
+  (2 s, then 4 s). Each retry logs one `timeline_page_retry` warning (`group_id`, `attempt`,
+  `error_type`). This includes such a failure of the token refresh a 401 triggered. Nothing else
+  is retried: not HTTP 429, not a refused request, a 404 or an unreadable answer, not
+  `SessionExpiredError` or `RefreshFailedError`, and not the `order=asc` probe.
+- **Raises**: `ApiError` if a page request fails (for the failures above, on its last try; with or
+  without a cursor; see "Errors of the GET methods"), or if pagination stops in a way that could hide unfetched
   messages: a page answered with 404 or an empty page carrying a continuation after
   earlier pages were collected; on a full fetch, a first page answered with 404 or an empty
   first page carrying a continuation (with a cursor, both return `[]`); or, on a

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. Every other failure behaves as before.
 - `SyncManager.process_media_queue` now lets every item finish and saves the
   state before it raises an error of one item.
+- `Client.get_messages` now sends a timeline page again when it fails with a
+  network error, a timeout or a 5xx: up to 3 tries, 2 s and then 4 s apart.
+  Before, the first such failure raised `ApiError`; now it is raised after the
+  last try. It still never returns a partial timeline.
 
 ## [0.5.2] - 2027-01-01
 
