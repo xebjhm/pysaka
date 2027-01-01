@@ -24,6 +24,20 @@ MEDIA_DOWNLOAD_CONCURRENCY_INCREMENTAL = 5  # Incremental: gentle on server
 MEDIA_GIVE_UP_TRIES = 5
 MEDIA_GIVE_UP_INTERVAL = 20 * 3600.0
 
+# ``Client.get_messages``: tries in total for one timeline page that fails with a network
+# error, a timeout or a 5xx, and the seconds waited before a retry, multiplied by the
+# number of the failed try.
+TIMELINE_PAGE_RETRIES = 3
+TIMELINE_PAGE_RETRY_DELAY = 2.0
+
+# ``Client.download_file``: seconds to open a connection and seconds without a single byte
+# before a request fails. There is no total limit, so time spent waiting for a free
+# connection is not counted and a large file on a slow line is not cut off. The body is
+# written to disk in chunks of at most this many bytes.
+MEDIA_CONNECT_TIMEOUT = 30.0
+MEDIA_READ_TIMEOUT = 60.0
+MEDIA_CHUNK_BYTES = 64 * 1024
+
 
 # =============================================================================
 # Blog Sync Configuration (re-exported from blog.config for convenience)

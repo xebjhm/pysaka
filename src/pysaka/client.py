@@ -8,20 +8,43 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Optional, Union, overload
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import aiofiles
 import aiohttp
 import structlog
 
+from .config import (
+    MEDIA_CHUNK_BYTES,
+    MEDIA_CONNECT_TIMEOUT,
+    MEDIA_READ_TIMEOUT,
+    TIMELINE_PAGE_RETRIES,
+    TIMELINE_PAGE_RETRY_DELAY,
+)
 from .credentials import get_token_manager
-from .exceptions import ApiError, AuthError, RateLimitedError, RefreshFailedError, SessionExpiredError
+from .exceptions import (
+    ApiError,
+    AuthError,
+    RateLimitedError,
+    RefreshFailedError,
+    SessionExpiredError,
+    StorageFullError,
+    disk_full_raises,
+    is_disk_full,
+    raise_if_disk_full,
+)
 from .net_policy import as_int_id, media_url_refusal, secure_media_url
-from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is_present
+from .utils import (
+    fsync_if_supported,
+    get_jwt_remaining_seconds,
+    get_media_extension,
+    media_file_is_present,
+)
 
 logger = structlog.get_logger()
 
@@ -62,6 +85,34 @@ REFRESH_429_MAX_COOLDOWN = 900.0
 # service -> ``time.monotonic()`` deadline. Process-wide for the same reason as above.
 _REFRESH_BLOCKS: dict[str, float] = {}
 _REFRESH_BLOCKS_LOCK = threading.Lock()
+
+# Temp files that a running download of this process is writing. Guarded by the lock.
+_PARTS_IN_USE: set[Path] = set()
+_PARTS_LOCK = threading.Lock()
+
+
+def _claim_part(filepath: Path) -> Path:
+    """A temp file for one download to ``filepath``, used by no other running one.
+
+    ``<name>.part``, or ``<name>.<8 hex digits>.part`` while that one is taken.
+    Give it back with :func:`_release_part`.
+    """
+    part = filepath.with_name(f"{filepath.name}.part")
+    with _PARTS_LOCK:
+        while part in _PARTS_IN_USE:
+            part = filepath.with_name(f"{filepath.name}.{uuid.uuid4().hex[:8]}.part")
+        _PARTS_IN_USE.add(part)
+    return part
+
+
+def _release_part(part: Path) -> None:
+    """Remove ``part`` if it is still there and give its name back."""
+    try:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+    finally:
+        with _PARTS_LOCK:
+            _PARTS_IN_USE.discard(part)
 
 
 def _block_refresh(service: str, retry_after: Optional[float]) -> None:
@@ -139,6 +190,26 @@ def _redact_url(url: str) -> str:
         port = None
     netloc = f"{host}:{port}" if host and port is not None else host
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def url_lifetime_seconds(url: str, now: Optional[float] = None) -> Optional[int]:
+    """Seconds until the ``Expires`` query value of a signed URL, negative when it is past.
+
+    ``Expires`` is read as epoch seconds; ``now`` (epoch seconds) defaults to the
+    current time. None when the URL has no such value, when the value is not a
+    number of at most 19 ASCII digits, or when the URL cannot be parsed. Never
+    raises for a bad URL, and logs nothing.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        values = parse_qs(urlsplit(url).query).get("Expires")
+    except ValueError:
+        return None
+    expires = as_int_id(values[0]) if values else None
+    if expires is None:
+        return None
+    return int(expires - (time.time() if now is None else now))
 
 
 def _int_or_none(value: Any) -> Optional[int]:
@@ -1181,13 +1252,23 @@ class Client:
             as the start of the timeline when the room's first message (probed
             with ``order=asc``) has the smallest id among the collected
             messages; merely being collected is not enough.
+            Messages published at the cursor's own timestamp are included: paging
+            goes on past a page whose oldest message has exactly that timestamp,
+            if the page carries a continuation.
             Rows whose ``id`` is not an integer (or the ASCII digits of one) are
             dropped and counted in a ``Timeline ids refused`` warning; every
             returned row's ``id`` is an ``int``. The page's oldest timestamp
             (progress callback, cursor stop) is read from its last kept row.
 
+        A page request that fails with a network error, a timeout or a 5xx is sent
+        again, up to ``TIMELINE_PAGE_RETRIES`` tries in total, after
+        ``TIMELINE_PAGE_RETRY_DELAY`` seconds times the number of the failed try
+        (one ``timeline_page_retry`` warning each). This includes such a failure of
+        the token refresh a 401 triggered. The ``order=asc`` probe is not retried.
+
         Raises:
-            ApiError: If a page request fails (see ``fetch_json``), whatever the
+            ApiError: If a page request fails (see ``fetch_json``; for the failures
+                above, on its last try), whatever the
                 cursor. Also if pagination stops in a way that could hide unfetched
                 messages — a page answered with 404 or an empty page carrying a
                 continuation after earlier pages were collected; on a full fetch
@@ -1234,7 +1315,27 @@ class Client:
                 if max_id and page == 0 and not current_continuation:
                     params["max_id"] = max_id
 
-                data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
+                attempt = 1
+                while True:
+                    try:
+                        data = await self.fetch_json(session, f"/groups/{group_id}/timeline", params)
+                        break
+                    except ApiError as e:
+                        # Only failures that may pass on their own: a 5xx, or no answer
+                        # (network error, timeout). A 429 and a refusal are final.
+                        passing = (e.status_code is not None and e.status_code >= 500) or isinstance(
+                            e.__cause__, (aiohttp.ClientError, asyncio.TimeoutError)
+                        )
+                        if not passing or attempt >= TIMELINE_PAGE_RETRIES:
+                            raise
+                        logger.warning(
+                            "timeline_page_retry",
+                            group_id=group_id,
+                            attempt=attempt,
+                            error_type=type(e.__cause__ or e).__name__,
+                        )
+                        await asyncio.sleep(TIMELINE_PAGE_RETRY_DELAY * attempt)
+                        attempt += 1
                 if not data:
                     # No data: a 404 (the only failure fetch_json answers with None)
                     # or an empty object.
@@ -1308,10 +1409,12 @@ class Client:
                     else:
                         progress_callback(oldest_in_batch, len(all_messages))
 
-                # Stop condition: oldest message in this batch is older than cursor
+                # Stop condition: oldest message in this batch is older than cursor. Not
+                # on equality: the cursor is inclusive (see the filter below), and the
+                # next page may hold more messages with the cursor's timestamp.
                 if effective_ts:
                     oldest_timestamp = oldest_in_batch or ""
-                    if oldest_timestamp and oldest_timestamp <= effective_ts:
+                    if oldest_timestamp and oldest_timestamp < effective_ts:
                         break
 
                 current_continuation = data.get("continuation")
@@ -1408,20 +1511,22 @@ class Client:
     _MAX_MEDIA_REDIRECTS = 3
 
     async def _get_media(
-        self, session: aiohttp.ClientSession, url: str
-    ) -> Union[tuple[int, bytes, Optional[str], Optional[str]], str]:
-        """GET ``url``, following up to ``_MAX_MEDIA_REDIRECTS`` redirects by hand.
+        self, session: aiohttp.ClientSession, url: str, part: Path
+    ) -> Union[tuple[int, int, Optional[str], Optional[str]], str]:
+        """GET ``url`` into ``part``, following up to ``_MAX_MEDIA_REDIRECTS`` redirects by hand.
 
         Each redirect target must pass :func:`pysaka.net_policy.media_url_refusal`
-        (``http://`` is upgraded). Returns ``(status, body, content_length,
-        content_encoding)`` of the final response (body empty unless the status
-        is 200), or a refusal code: ``redirect_<code>``,
-        ``redirect_without_location`` or ``redirect_limit``. Network errors
-        propagate.
+        (``http://`` is upgraded). The body of a 200 is streamed to ``part`` and
+        fsynced; any other status writes nothing. Returns ``(status, size,
+        content_length, content_encoding)`` of the final response (``size`` is the
+        number of bytes written), or a refusal code: ``redirect_<code>``,
+        ``redirect_without_location`` or ``redirect_limit``. Network, timeout and
+        file errors propagate and may leave ``part`` behind.
         """
         current = url
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=MEDIA_CONNECT_TIMEOUT, sock_read=MEDIA_READ_TIMEOUT)
         for _ in range(self._MAX_MEDIA_REDIRECTS + 1):
-            async with session.get(current, allow_redirects=False) as resp:
+            async with session.get(current, allow_redirects=False, timeout=timeout) as resp:
                 if resp.status in self._MEDIA_REDIRECT_STATUSES:
                     location = resp.headers.get("Location")
                     if not location:
@@ -1433,11 +1538,18 @@ class Client:
                     current = secure_media_url(target)
                     continue
                 if resp.status != 200:
-                    return resp.status, b"", None, None
-                data = await resp.read()
+                    return resp.status, 0, None, None
+                size = 0
+                async with aiofiles.open(part, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(MEDIA_CHUNK_BYTES):
+                        await f.write(chunk)
+                        size += len(chunk)
+                    # On disk before the rename, so a power cut cannot leave a short file.
+                    await f.flush()
+                    await asyncio.to_thread(fsync_if_supported, f.fileno())
                 return (
                     200,
-                    data,
+                    size,
                     resp.headers.get("Content-Length"),
                     resp.headers.get("Content-Encoding"),
                 )
@@ -1453,15 +1565,22 @@ class Client:
         retries: int = 3,
     ) -> bool:
         """
-        Download a file to disk safely: write to a ``*.part`` temp then atomically
-        rename. Validates the body is non-empty and (when the server sends
-        ``Content-Length`` and no ``Content-Encoding``) matches the declared size.
+        Download a file to disk safely: stream it to a ``*.part`` temp, fsync, then
+        atomically rename. A request fails after ``MEDIA_CONNECT_TIMEOUT`` seconds
+        without a connection or ``MEDIA_READ_TIMEOUT`` seconds without a byte; there
+        is no total time limit. Calls that run at the same time for one ``filepath``
+        each write a temp file of their own. Validates the body is non-empty and
+        (when the server sends ``Content-Length`` and no ``Content-Encoding``)
+        matches the declared size.
         The length check is skipped when the response carries a
         ``Content-Encoding`` header (e.g. gzip/deflate/br), since aiohttp
         transparently decompresses the body while ``Content-Length`` still
         reflects the compressed wire size. Retries transient failures
-        with a short backoff. On ultimate failure leaves NO file behind — a prior
-        truncated/0-byte stub is treated as missing and re-downloaded.
+        with a short backoff. A call that fails or is cancelled leaves no file of
+        its own behind. A ``*.part`` left by a killed process is never taken for a
+        finished file: ``<name>.part`` is overwritten by the next download, a
+        ``<name>.<hex>.part`` stays. A prior 0-byte stub is treated as missing and
+        re-downloaded.
 
         Refuses a URL that :func:`pysaka.net_policy.media_url_refusal` rejects
         (``Download refused`` with the ``reason``; no request is sent) and fetches
@@ -1478,9 +1597,15 @@ class Client:
 
         Returns:
             True if a non-empty file exists at ``filepath`` afterward, else False.
+            False, without a request, also when the folder of ``filepath`` cannot
+            be created (``Download folder not created``).
             When the last answer said the file does not exist (404, 410) or the
             URL was refused, :meth:`take_unavailable_reason` tells which; it
             tells a last answer of 403 only when asked for it.
+
+        Raises:
+            StorageFullError: the drive is full. No further attempt is made and
+                the ``*.part`` file is removed.
         """
         self._unavailable_media.pop(filepath, None)
         if not url:
@@ -1496,45 +1621,56 @@ class Client:
             return False
         url = secure_media_url(url)
 
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        tmp = filepath.with_name(filepath.name + ".part")
+        try:
+            with disk_full_raises("download"):
+                filepath.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # E.g. a file where the folder belongs: this download fails, the others of a queue go on.
+            logger.error("Download folder not created", error_type=type(e).__name__)
+            return False
         last_err: Optional[str] = None
         last_err_is_type = False  # last_err is an exception type name, not a reason
         safe_url = _redact_url(url)
 
-        for attempt in range(retries):
-            try:
-                result = await self._get_media(session, url)
-                if isinstance(result, str):
-                    # A refused redirect is a decision, not a transient error.
-                    logger.warning("Download refused", reason=result)
-                    with contextlib.suppress(OSError):
-                        tmp.unlink(missing_ok=True)
-                    self._unavailable_media[filepath] = result
-                    return False
-                status, data, declared, encoding = result
-                if status != 200:
-                    last_err, last_err_is_type = f"status {status}", False
-                    logger.warning("Download failed", status=status, url=safe_url)
-                elif not data:
-                    last_err, last_err_is_type = "empty body", False
-                elif encoding is None and declared is not None and declared.isdigit() and int(declared) != len(data):
-                    last_err, last_err_is_type = f"size mismatch got={len(data)} declared={declared}", False
-                else:
-                    async with aiofiles.open(tmp, "wb") as f:
-                        await f.write(data)
-                    os.replace(tmp, filepath)
-                    return True
-            except Exception as e:  # noqa: BLE001 - transient network errors are retried
-                # str(e) can embed the signed URL, so only the exception type is kept.
-                last_err, last_err_is_type = type(e).__name__, True
-                logger.warning("Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1)
+        attempt = 0
+        tmp = _claim_part(filepath)
+        try:
+            for attempt in range(retries):
+                try:
+                    result = await self._get_media(session, url, tmp)
+                    if isinstance(result, str):
+                        # A refused redirect is a decision, not a transient error.
+                        logger.warning("Download refused", reason=result)
+                        self._unavailable_media[filepath] = result
+                        return False
+                    status, size, declared, encoding = result
+                    if status != 200:
+                        last_err, last_err_is_type = f"status {status}", False
+                        logger.warning("Download failed", status=status, url=safe_url)
+                    elif not size:
+                        last_err, last_err_is_type = "empty body", False
+                    elif encoding is None and declared is not None and declared.isdigit() and int(declared) != size:
+                        last_err, last_err_is_type = f"size mismatch got={size} declared={declared}", False
+                    else:
+                        os.replace(tmp, filepath)
+                        return True
+                except Exception as e:  # noqa: BLE001 - transient network errors are retried
+                    if is_disk_full(e):  # another attempt cannot succeed
+                        raise_if_disk_full(e, "download")
+                    # str(e) can embed the signed URL, so only the exception type is kept.
+                    last_err, last_err_is_type = type(e).__name__, True
+                    logger.warning(
+                        "Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1
+                    )
 
-            if attempt < retries - 1:
-                await asyncio.sleep(0.5 * (attempt + 1))
+                if attempt < retries - 1:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        except asyncio.CancelledError:
+            logger.info("Download cancelled", attempt=attempt + 1)
+            raise
+        finally:
+            _release_part(tmp)
 
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
         # error_type only ever holds an exception type; other failures are a reason.
         detail = {"error_type": last_err} if last_err_is_type else {"reason": last_err}
         logger.error("Download ultimately failed", url=safe_url, **detail)
@@ -1573,6 +1709,9 @@ class Client:
 
         Returns:
             Path to the downloaded file, or None if no media/download failed.
+
+        Raises:
+            StorageFullError: the drive is full (see :meth:`download_file`).
         """
         raw_type = message.get("type")
         msg_type = "text"
@@ -1607,7 +1746,10 @@ class Client:
 
             if await self.download_file(session, media_url, filepath):
                 return filepath
+        except StorageFullError:
+            raise
         except Exception as e:
+            raise_if_disk_full(e, "download")
             logger.error("Message media download error", error_type=type(e).__name__)
 
         return None

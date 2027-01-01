@@ -10,6 +10,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Callable, Literal, Optional, TypeVar
 
 import aiofiles
@@ -17,15 +18,23 @@ import aiohttp
 import structlog
 
 from . import profile_images, roster
-from .client import Client
+from .client import Client, url_lifetime_seconds
 from .config import MEDIA_GIVE_UP_INTERVAL, MEDIA_GIVE_UP_TRIES
-from .exceptions import RefreshFailedError, SessionExpiredError
+from .exceptions import (
+    RefreshFailedError,
+    SessionExpiredError,
+    StorageFullError,
+    disk_full_raises,
+    is_disk_full,
+    raise_if_disk_full,
+)
 from .media import get_audio_metadata, get_media_dimensions
 from .net_policy import as_int_id, is_contained, media_url_refusal
 from .utils import (
     CANCELED_STATES,
     _normalized_type,
     _short_path,
+    fsync_if_supported,
     get_media_extension,
     media_file_is_present,
     normalize_message,
@@ -141,12 +150,129 @@ class MediaRun:
     held: dict[Path, dict[str, Any]] = field(init=False, default_factory=dict)
 
 
+class MediaCursorTracker:
+    """Moves members' cursors forward as the media that held them arrives.
+
+    :meth:`SyncManager.sync_member` holds a member's cursor at the oldest message whose
+    media it queued, and stores the value to release it to as
+    ``sync_state["<gid>_<mid>"]["media_hold_release_ts"]``. Create one tracker per
+    manager and sync, after its last ``sync_member`` call and from its whole media
+    queue, then call :meth:`settle` with each part of the queue that
+    :meth:`SyncManager.process_media_queue` has worked through. A file that is not in
+    ``queue`` cannot hold a cursor, so a tracker made from a part of the queue would
+    release too early. Without a tracker the cursor stays held until the next sync.
+    """
+
+    def __init__(self, manager: "SyncManager", queue: list[dict[str, Any]]) -> None:
+        """Index the timestamps of the queued items by member; does not look at the disk.
+
+        Args:
+            manager: The manager whose ``sync_member`` calls filled ``queue``.
+            queue: The whole media queue of the sync. Items without ``state_key``
+                (not queued by ``sync_member``) are ignored.
+        """
+        self._manager = manager
+        # state_key -> destination path -> oldest timestamp of the items still holding.
+        self._holding: dict[str, dict[Path, str]] = {}
+        # state_key -> the hold this queue belongs to (see settle).
+        self._release_ts: dict[str, Any] = {}
+        for item in queue:
+            state_key = item.get("state_key")
+            if not state_key:
+                continue
+            timestamp = item.get("timestamp") or ""  # as the cursor block of the sync does
+            holding = self._holding.setdefault(state_key, {})
+            holding[item["path"]] = min(timestamp, holding.get(item["path"], timestamp))
+            self._release_ts[state_key] = (manager.sync_state.get(state_key) or {}).get("media_hold_release_ts")
+
+    def settle(self, processed: list[dict[str, Any]]) -> dict[str, int]:
+        """Move the cursors of the members in ``processed`` as far as their media allows.
+
+        A processed item stops holding when its file is on disk, or when it was given
+        up (the rule by which the next sync would not queue it either, see
+        :meth:`SyncManager.given_up_media`). Every other item keeps holding, also one
+        that was not processed yet. The cursor is raised to the oldest timestamp still
+        holding, at most to ``media_hold_release_ts``, and never lowered. It is
+        inclusive, so the next sync reads the message it stops at again. When nothing
+        holds any more, ``media_hold_release_ts`` is removed. An item older than the
+        cursor does not hold it (a history scan queues such items).
+
+        Left alone: items without ``state_key``, members without
+        ``media_hold_release_ts``, and members whose hold is no longer the one the
+        tracker was created with, because another sync replaced it.
+
+        Call it after the metadata of these items was written
+        (:meth:`SyncManager.update_message_metadata`), since the next sync may not read
+        their messages again. A file held for a 403 is given up by
+        :meth:`SyncManager.settle_media_run` only: settle its item again after that.
+
+        It changes ``sync_state`` and saves it once when something changed: call it from
+        the event loop, not from a worker thread. It looks at the disk at most once per
+        processed item.
+
+        Returns:
+            ``{"advanced": n, "released": n, "held": n}``, counting members: cursors
+            raised, holds removed, and members of ``processed`` still held.
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved; the
+                cursors are then moved in memory only.
+        """
+        manager = self._manager
+        touched: dict[str, dict[Path, str]] = {}
+        for item in processed:
+            state_key = item.get("state_key")
+            if not state_key or state_key not in self._holding:
+                continue
+            holding = touched.setdefault(state_key, self._holding[state_key])
+            path = item["path"]
+            if path in holding and (media_file_is_present(path) or self._is_given_up(item)):
+                del holding[path]
+
+        advanced = released = held = replaced = 0
+        for state_key, holding in touched.items():
+            entry = dict(manager.sync_state.get(state_key) or {})
+            release_ts = entry.get("media_hold_release_ts")
+            if not isinstance(release_ts, str):
+                continue
+            if release_ts != self._release_ts[state_key]:
+                replaced += 1  # its media is in another queue
+                continue
+            cursor = entry.get("last_sync_ts") or ""
+            still_holding = [timestamp for timestamp in holding.values() if timestamp >= cursor]
+            target = min([release_ts, *still_holding])
+            if target > cursor:
+                entry["last_sync_ts"] = target
+                advanced += 1
+            if still_holding:
+                held += 1
+            else:
+                del entry["media_hold_release_ts"]
+                released += 1
+            manager.sync_state[state_key] = entry
+        if replaced:
+            logger.debug("media_cursor_skipped", reason="hold_replaced", count=replaced)
+        if advanced or released:
+            logger.info("media_cursor_settled", advanced=advanced, released=released, held=held)
+            manager.save_sync_state()  # logs its own failure; the next sync then reads more again
+        return {"advanced": advanced, "released": released, "held": held}
+
+    def _is_given_up(self, item: dict[str, Any]) -> bool:
+        """True when the next sync would not queue this item any more, by the rule that sync uses."""
+        message_id = item["message_id"]
+        row = {"id": message_id, "file": item["url"]}
+        return message_id in self._manager._given_up_ids(item["state_key"], [row])
+
+
 class SyncManager:
     """
     Manages synchronization of messages and media for a specific client.
 
     Handles state tracking, message fetching, deduplication, and media downloading.
     """
+
+    # The media queue saved for the next run (save_owed_media), inside output_dir.
+    OWED_MEDIA_FILE = "media_owed.json"
 
     def __init__(self, client: Client, output_dir: Path):
         """
@@ -171,6 +297,11 @@ class SyncManager:
         # never finalizes leaves the flags and cursors unset.
         self._pending_backfill: dict[str, tuple[list[Path], bool]] = {}
         self._pending_letters: dict[str, tuple[list[Path], str]] = {}
+        # For the owed media list (save_owed_media). state_key -> (hold mark, the files
+        # the hold depends on), as this manager queued them or loaded them whole.
+        self._holders: dict[str, tuple[list[Any], set[Path]]] = {}
+        # A loaded list was not whole: nothing saved is, until clear_owed_media.
+        self._owed_incomplete = False
         self.load_sync_state()
 
     def load_sync_state(self) -> None:
@@ -238,6 +369,9 @@ class SyncManager:
             (``sync_state_problem`` is ``"unreadable"``: writing would replace
             every stored cursor). Both are logged; ``self.sync_state`` in memory
             is unchanged.
+
+        Raises:
+            StorageFullError: the drive is full; the file on disk is unchanged.
         """
         if self.sync_state_problem == "unreadable":
             logger.warning("Sync state not saved", file=_short_path(self.state_file), reason="unreadable_at_load")
@@ -253,16 +387,25 @@ class SyncManager:
         (see the messages.json / metadata writes). The shared ``sync_state`` writes
         deliberately do NOT offload: callers gather ``sync_member`` across groups, so
         running the mutate+serialize on the single event-loop thread is what keeps
-        ``self.sync_state`` race-free — at the cost of a brief loop stall only on the
-        rare Windows-lock retry.
+        ``self.sync_state`` race-free — at the cost of a brief loop stall for the
+        ``fsync`` of every write (long on a slow drive) and for the rare
+        Windows-lock retry. A file system without ``fsync`` support is written to
+        without it (:func:`pysaka.utils.fsync_if_supported`).
 
         Returns True on success, False if the write/replace ultimately failed — so
         callers can avoid advancing persisted state past data that never hit disk.
+
+        Raises:
+            StorageFullError: the drive is full (never reported as False). ``target``
+                keeps its previous content and the temp file is removed.
         """
         tmp = target.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+                # On disk before the rename, so a power cut cannot leave a short file.
+                f.flush()
+                fsync_if_supported(f.fileno())
 
             last_err: Optional[Exception] = None
             for attempt in range(retries):
@@ -270,6 +413,8 @@ class SyncManager:
                     os.replace(tmp, target)
                     return True
                 except OSError as e:
+                    if is_disk_full(e):  # not a file lock: waiting does not help
+                        raise
                     last_err = e
                     # Brief wait for the file lock to release before retrying.
                     if attempt < retries - 1:
@@ -282,6 +427,7 @@ class SyncManager:
             )
             return False
         except Exception as e:
+            raise_if_disk_full(e, "messages" if target.name in ("messages.json", "letters.json") else "state")
             logger.error("Failed to write file", file=_short_path(target), error_type=type(e).__name__)
             return False
         finally:
@@ -357,6 +503,7 @@ class SyncManager:
         Raises:
             ValueError: the file is unreadable JSON and ``on_corrupt`` is ``"raise"``.
             OSError: reading the file, or renaming it aside, failed.
+            StorageFullError: the write failed because the drive is full.
         """
         with _lock_for(path):
             current: Optional[Any] = None
@@ -389,20 +536,28 @@ class SyncManager:
 
         Caller must hold the file's lock. Returns whether the write succeeded; if
         not, the unreadable file is put back. Raises ``OSError``, with nothing
-        changed, when it cannot be renamed aside.
+        changed, when it cannot be renamed aside, and ``StorageFullError``, after
+        putting the file back, when the drive is full.
         """
         aside = SyncManager._move_corrupt_aside(path)
-        if SyncManager._atomic_write_json(path, data):
+        wrote = False
+        try:
+            wrote = SyncManager._atomic_write_json(path, data)
+        finally:
+            if not wrote:
+                try:
+                    aside.replace(path)
+                except OSError as e:
+                    logger.warning(
+                        "Unreadable JSON file not put back",
+                        file=path.name,
+                        kept_as=aside.name,
+                        error_type=type(e).__name__,
+                    )
+        if wrote:
             logger.info("Unreadable JSON file kept aside by the rebuild", file=path.name, kept_as=aside.name)
             SyncManager._prune_corrupt_copies(path)
-            return True
-        try:
-            aside.replace(path)
-        except OSError as e:
-            logger.warning(
-                "Unreadable JSON file not put back", file=path.name, kept_as=aside.name, error_type=type(e).__name__
-            )
-        return False
+        return wrote
 
     @staticmethod
     def update_message_fields_sync(messages_file: Path, message_id: int, fields: dict[str, Any]) -> bool:
@@ -448,12 +603,20 @@ class SyncManager:
         """Async form of :meth:`update_message_fields_sync` (runs it in a thread).
 
         Same return value, ``message_id`` handling and exceptions (``ValueError``
-        on unreadable JSON, ``OSError`` on read errors).
+        on unreadable JSON, ``OSError`` on read errors, ``StorageFullError`` on a
+        full drive).
         """
         return await asyncio.to_thread(SyncManager.update_message_fields_sync, messages_file, message_id, fields)
 
     def update_sync_state(
-        self, group_id: int, member_id: int, last_msg_id: int, count: int, last_ts: Optional[str] = None
+        self,
+        group_id: int,
+        member_id: int,
+        last_msg_id: int,
+        count: int,
+        last_ts: Optional[str] = None,
+        *,
+        release_ts: Optional[str] = None,
     ) -> None:
         """
         Update state for a specific member after sync.
@@ -463,7 +626,11 @@ class SyncManager:
             member_id: ID of the member.
             last_msg_id: The highest message ID synced (diagnostic only).
             count: Total message count after merge.
-            last_ts: The newest message's published_at timestamp (primary cursor).
+            last_ts: The primary cursor: the newest message's published_at timestamp,
+                or an older one that the next sync must read again (inclusive).
+            release_ts: When queued media lowered ``last_ts``, the value it would have
+                had otherwise. Stored as ``media_hold_release_ts`` for
+                :class:`MediaCursorTracker`; None removes that key.
         """
         key = f"{group_id}_{member_id}"
         # Merge, don't replace: other features keep their own keys in the entry
@@ -478,6 +645,10 @@ class SyncManager:
                 "last_sync": datetime.now(timezone.utc).isoformat() + "Z",
             }
         )
+        if release_ts is None:
+            entry.pop("media_hold_release_ts", None)
+        else:
+            entry["media_hold_release_ts"] = release_ts
         self.sync_state[key] = entry
         self.save_sync_state()
 
@@ -660,6 +831,9 @@ class SyncManager:
             a warning ``Room history scan not saved`` is logged, the flag stays
             set in memory (:meth:`history_scanned` is True for this manager), and
             the room is scanned again after a restart.
+
+        Raises:
+            StorageFullError: the drive is full; the flag stays set in memory only.
         """
         key = self._room_state_key(group_id)
         entry = dict(self.sync_state.get(key) or {})
@@ -854,10 +1028,14 @@ class SyncManager:
         warning with group id, member id and the error type; the caller must then
         skip the member without writing anything or moving a cursor, so the next
         sync retries the rename instead of creating a second folder.
+
+        Raises:
+            StorageFullError: the drive is full.
         """
         try:
             return self._ensure_member_dir(self._ensure_group_dir(group), member_id, name)
         except OSError as e:
+            raise_if_disk_full(e, "messages")
             logger.warning(
                 "Sync skipped: folder rename failed",
                 group_id=group["id"],
@@ -875,6 +1053,7 @@ class SyncManager:
         own separator style; a value that does not start with the old folder, and
         every other field, are left as they are. Runs under the file lock. A failure
         is logged (file and error type) and not raised: the folder is already renamed.
+        Only a full drive raises (``StorageFullError``).
         """
         old_prefix = old_dir.relative_to(self.output_dir).as_posix() + "/"
         new_prefix = new_dir.relative_to(self.output_dir).as_posix()
@@ -959,7 +1138,13 @@ class SyncManager:
             progress_callback: Optional callback for progress updates.
             prefetched_messages: Pre-fetched group timeline messages. When
                 provided, the API call is skipped and messages are filtered
-                from this list instead (using this member's own last_id).
+                from this list instead (using this member's own cursor). The
+                list must hold every room message at or after
+                ``get_last_ts(group_id, member_id)`` for EVERY member synced
+                from it, including authors who are not in the caller's member
+                list (graduated members, the official account): a window that
+                starts later moves that member's cursor past older rows whose
+                media is still missing.
             on_new_messages: Optional ``callback(member_info, new_messages)``
                 (sync or async) called once after a successful write when at
                 least one message was not on disk before. Not called during
@@ -1007,7 +1192,7 @@ class SyncManager:
         (``OSError``, e.g. a file locked on Windows), a warning with group id,
         member id and error type is logged and 0 is returned: nothing is written,
         the cursor is untouched and profile images are skipped, so the next sync
-        retries the rename.
+        retries the rename. A full drive raises ``StorageFullError`` instead.
 
         Returns:
             Number of messages processed in this run (includes re-fetched
@@ -1015,6 +1200,11 @@ class SyncManager:
 
         Returns 0 without touching the disk when the group or member id is not an
         integer (``Room ids refused``); numeric-string ids are used as ``int``.
+
+        Raises:
+            SessionExpiredError, RefreshFailedError: auth failures propagate.
+            StorageFullError: an archive or state file could not be written
+                because the drive is full (the profile-image step only logs it).
         """
         checked = self._room_ids(group, member)
         if checked is None:
@@ -1223,6 +1413,7 @@ class SyncManager:
         Raises:
             SessionExpiredError: authentication failed (also
                 ``RefreshFailedError``); the flag is left unset.
+            StorageFullError: the drive is full (a download or a file write).
             OSError: reading or writing ``messages.json`` or its media failed
                 after the fetch (other unexpected errors after the fetch also
                 propagate), so callers should wrap the call. These do not raise
@@ -1414,12 +1605,13 @@ class SyncManager:
 
         Raises:
             SessionExpiredError, RefreshFailedError: auth failures propagate.
+            StorageFullError: the drive is full (a download or a file write).
             OSError: creating the member directory, or file I/O after the fetch,
                 failed (other unexpected errors after the fetch also propagate),
                 so callers should wrap the call. A failed fetch does not raise: it
                 logs and returns 0 (a corrupt ``letters.json`` is already set aside
                 by then, so the next call rebuilds it). A failed folder rename does
-                not raise either: a warning with group id, member id and error type
+                not raise either (except on a full drive): a warning with group id, member id and error type
                 is logged and 0 returned, nothing is written and the letters cursor
                 is untouched.
 
@@ -1541,7 +1733,8 @@ class SyncManager:
             if renamed is None:
                 return 0
             member_dir = renamed
-            member_dir.mkdir(parents=True, exist_ok=True)
+            with disk_full_raises("messages"):
+                member_dir.mkdir(parents=True, exist_ok=True)
             try:
                 wrote, added = await asyncio.to_thread(self._locked_update, letters_file, mutate)
             except ValueError:
@@ -1627,6 +1820,10 @@ class SyncManager:
             ``still_pending`` counts entries left incomplete; ``saved`` is
             False only when a needed ``sync_state`` write failed (the new
             values then stay in memory for this run only).
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved; the
+                new values stay in memory for this run only.
         """
         report: dict[str, Any] = {"backfill_marked": 0, "letters_marked": 0, "still_pending": 0}
         changed = False
@@ -1685,6 +1882,9 @@ class SyncManager:
 
         Returns:
             ``{"downloaded": n, "skipped": n, "failed": n}``.
+
+        Raises:
+            StorageFullError: the drive is full (a download or the index write).
         """
         urls = profile_images.image_urls(group, member)
         root = member_dir / profile_images.DIR_NAME
@@ -1718,7 +1918,8 @@ class SyncManager:
             return profile_images.merge_index(current, archived, urls, now_iso), None
 
         if urls or (root / profile_images.INDEX_NAME).exists():
-            root.mkdir(parents=True, exist_ok=True)
+            with disk_full_raises("state"):
+                root.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(
                 self._locked_update, root / profile_images.INDEX_NAME, mutate, on_corrupt="quarantine"
             )
@@ -1829,9 +2030,10 @@ class SyncManager:
         if renamed is None:
             return None
         member_dir = renamed
-        member_dir.mkdir(parents=True, exist_ok=True)
-        for t in ["picture", "video", "voice"]:
-            (member_dir / t).mkdir(exist_ok=True)
+        with disk_full_raises("messages"):
+            member_dir.mkdir(parents=True, exist_ok=True)
+            for t in ["picture", "video", "voice"]:
+                (member_dir / t).mkdir(exist_ok=True)
 
         last_ts = self.get_last_ts(gid, mid)
         logger.info("Syncing member", member=mname, member_id=mid, last_ts=last_ts)
@@ -1968,7 +2170,15 @@ class SyncManager:
                 given_up=self._given_up_ids(state_key, messages),
             )
             for item in media_queue[queued_before:]:
-                item["state_key"] = state_key  # lets process_media_queue count failed tries
+                # Lets process_media_queue count failed tries and MediaCursorTracker find the member.
+                item["state_key"] = state_key
+            # Taken now: other members append to a shared queue during the awaits below.
+            queued_paths = {item["path"] for item in media_queue[queued_before:]}
+            # A hold of an earlier sync says nothing about the rows read now. If this sync
+            # stops before update_sync_state, its queue must not release that hold: a row
+            # that failed to normalize queued no media.
+            if (self.sync_state.get(state_key) or {}).pop("media_hold_release_ts", None) is not None:
+                logger.info("media_cursor_hold", state_key=state_key, queued=len(queued_paths), held=False)
 
             member_block = {
                 "id": mid,
@@ -2056,9 +2266,16 @@ class SyncManager:
             # next timestamp-filtered sync re-fetches these messages and re-downloads.
             # Media that is unavailable for good stops doing so once it was given up
             # (see given_up_media): prepare_messages no longer queues it.
+            # MediaCursorTracker moves the cursor on to release_ts as the media lands.
+            release_ts: Optional[str] = None
             if earliest_pending_media_ts is not None and newest_ts is not None:
-                newest_ts = min(newest_ts, earliest_pending_media_ts)
-            self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts)
+                if earliest_pending_media_ts < newest_ts:
+                    release_ts = newest_ts
+                    newest_ts = earliest_pending_media_ts
+            self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts, release_ts=release_ts)
+            self._holders[state_key] = (self._hold_mark(state_key), queued_paths)
+            if release_ts is not None:
+                logger.info("media_cursor_hold", state_key=state_key, queued=len(queued_paths), held=True)
 
             if on_new_messages is not None and new_msgs and not recovering and not ignore_cursor:
                 member_info = {
@@ -2074,9 +2291,9 @@ class SyncManager:
 
             return len(processed)
 
-        except (SessionExpiredError, RefreshFailedError):
-            # Auth failure is not "no new messages" — propagate so the caller
-            # can prompt re-login instead of reporting a successful empty sync.
+        except (SessionExpiredError, RefreshFailedError, StorageFullError):
+            # Neither is "no new messages": propagate so the caller can prompt
+            # re-login (or report the full drive) instead of a successful empty sync.
             raise
         except Exception as e:
             # Only the type: the exception text (or its traceback) may quote message content.
@@ -2455,7 +2672,8 @@ class SyncManager:
             item_callback: Optional ``(ok)`` callback (sync or async), called
                 once per item: ``True`` after a successful download, ``False``
                 after a failed one or when the item is refused (see below), so a
-                caller can count processed items.
+                caller can count processed items. Not called for an item that
+                ended in ``StorageFullError``.
             run: Optional :class:`MediaRun` of the sync this call belongs to: the
                 same object for every call of one sync of this manager (one per
                 ``SyncManager`` and sync), given to :meth:`settle_media_run`
@@ -2487,6 +2705,11 @@ class SyncManager:
         Returns:
             Dict mapping member_dir to {message_id: metadata_dict} for downloaded media.
             metadata_dict contains: width, height, media_duration, is_muted (as applicable).
+
+        Raises:
+            StorageFullError: the drive is full. Raised after every item has
+                finished and ``sync_state`` was saved; the items that failed for
+                this are not counted as unavailable.
         """
         if not queue:
             return {}
@@ -2573,12 +2796,16 @@ class SyncManager:
             if item_callback:
                 await _call_safely(item_callback, "item", bool(res))
 
-        await asyncio.gather(*[worker(item) for item in queue])
+        # Let every worker finish before raising, so the tries counted so far are saved.
+        results = await asyncio.gather(*[worker(item) for item in queue], return_exceptions=True)
         for reason, count in refused.items():
             if count:
                 logger.warning("Media items refused", reason=reason, count=count)
         if state_changed:
             self.save_sync_state()  # logs its own failure; the tries are then counted again
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            raise next((e for e in errors if isinstance(e, StorageFullError)), errors[0])
         return metadata_by_dir
 
     def settle_media_run(self, run: MediaRun) -> dict[str, int]:
@@ -2608,6 +2835,9 @@ class SyncManager:
             (also those on disk by now), the files the run downloaded, and the
             tries counted now (a try within ``MEDIA_GIVE_UP_INTERVAL`` of the last
             counted one is not).
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved.
         """
         held, fetched = len(run.held), run.fetched
         counted = 0
@@ -2623,6 +2853,309 @@ class SyncManager:
         logger.info("Media run settled", held=held, fetched=fetched, counted=counted)
         return {"held": held, "fetched": fetched, "counted": counted}
 
+    def save_owed_media(self, queue: list[dict[str, Any]]) -> bool:
+        """Save a media queue, so that the next run can download what is still owed.
+
+        Writes ``<output_dir>/media_owed.json`` (``OWED_MEDIA_FILE``), replacing the
+        list saved before: ``{"version": 1, "saved_at": <UTC ISO>, "items": [...]}``,
+        each item with all of its keys, ``path`` and ``member_dir`` relative to
+        ``output_dir``, plus ``"complete": <bool>``. An item without a ``path``, with
+        a ``path`` or ``member_dir`` that is not a path, or with one that is not
+        below ``output_dir``, is left out: ``complete`` is then False, and
+        ``owed_media_not_saved`` gives a ``count`` per ``reason`` (``no_path``,
+        ``bad_path``, ``outside_output_dir``).
+
+        The file also keeps, per member of the items, the cursor hold at this
+        moment (``"holds"``: ``media_hold_release_ts`` and ``last_sync``).
+        ``complete`` is also False, logged as ``owed_media_saved_incomplete``, when
+        a held member of ``queue`` has files that may be missing from it: this
+        manager must have queued them (:meth:`sync_member`) or loaded them in a
+        complete list, and each must be in ``queue`` or on disk. And it stays False
+        after :meth:`load_owed_media` returned ``complete`` False, until
+        :meth:`clear_owed_media`.
+
+        The file holds the signed media URLs: it stays in the archive folder and
+        is removed by :meth:`clear_owed_media`. Logs
+        ``media_url_lifetime`` (seconds until the URLs of ``queue`` expire, see
+        :func:`pysaka.url_lifetime_seconds`). Blocking.
+
+        Returns:
+            True when the file was written, False when the write failed (logged).
+
+        Raises:
+            StorageFullError: the drive is full; the file keeps its previous content.
+        """
+        lifetimes = [url_lifetime_seconds(item.get("url", "")) for item in queue]
+        known = [seconds for seconds in lifetimes if seconds is not None]
+        logger.info(
+            "media_url_lifetime",
+            min_seconds=min(known, default=None),
+            max_seconds=max(known, default=None),
+            unknown=len(lifetimes) - len(known),
+        )
+        items: list[dict[str, Any]] = []
+        left_out = {"no_path": 0, "bad_path": 0, "outside_output_dir": 0}
+        for item in queue:
+            if "path" not in item:
+                left_out["no_path"] += 1
+                continue
+            stored = dict(item)
+            try:
+                stored["path"] = Path(item["path"]).relative_to(self.output_dir).as_posix()
+                if item.get("member_dir") is not None:
+                    stored["member_dir"] = Path(item["member_dir"]).relative_to(self.output_dir).as_posix()
+            except TypeError:
+                left_out["bad_path"] += 1
+                continue
+            except ValueError:
+                left_out["outside_output_dir"] += 1
+                continue
+            items.append(stored)
+        for reason, count in left_out.items():
+            if count:
+                logger.warning("owed_media_not_saved", reason=reason, count=count)
+        keys = {item["state_key"] for item in items if isinstance(item.get("state_key"), str)}
+        paths = {Path(item["path"]) for item in queue if isinstance(item.get("path"), (str, Path))}
+        unknown = sum(1 for key in keys if not self._knows_every_holder(key, paths))
+        complete = len(items) == len(queue) and not unknown and not self._owed_incomplete
+        if not complete:
+            logger.info(
+                "owed_media_saved_incomplete",
+                left_out=len(queue) - len(items),
+                unknown_members=unknown,
+                loaded_incomplete=self._owed_incomplete,
+            )
+        document = {
+            "version": 1,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "complete": complete,
+            "holds": {key: self._hold_mark(key) for key in sorted(keys)},
+            "items": items,
+        }
+        return self._atomic_write_json(self.output_dir / self.OWED_MEDIA_FILE, document)
+
+    def _hold_mark(self, state_key: str) -> list[Any]:
+        """What identifies the member's cursor hold: ``[media_hold_release_ts, last_sync]``.
+
+        ``last_sync`` tells two syncs apart that ended on the same release value.
+        """
+        entry = self.sync_state.get(state_key)
+        if not isinstance(entry, dict):
+            entry = {}
+        return [entry.get("media_hold_release_ts"), entry.get("last_sync")]
+
+    def _knows_every_holder(self, state_key: str, paths: set[Path]) -> bool:
+        """True when no file that holds the member's cursor can be missing from ``paths``."""
+        mark = self._hold_mark(state_key)
+        if mark[0] is None:  # no hold: nothing a tracker could release
+            return True
+        known = self._holders.get(state_key)
+        if known is None or known[0] != mark:
+            return False
+        return all(path in paths or media_file_is_present(path) for path in known[1])
+
+    def load_owed_media(self) -> dict[str, Any]:
+        """The media that :meth:`save_owed_media` saved and that is still owed.
+
+        ``items`` go to :meth:`process_media_queue` and :meth:`settle_media_run`
+        like freshly queued ones. ``expired_items`` are still owed too, but their
+        URL is past its ``Expires``, so there is nothing to download from it. Build
+        a tracker only when ``complete`` is True, and from both lists::
+
+            MediaCursorTracker(manager, loaded["items"] + loaded["expired_items"])
+
+        A file the tracker does not know cannot hold a cursor. Build it at once, before
+        any :meth:`sync_member` call. When ``complete`` is False, download ``items``
+        without a tracker: the cursor stays held, and the next history read queues
+        everything again.
+
+        A list that is not complete also makes every later :meth:`save_owed_media`
+        of this manager write ``complete`` False, until :meth:`clear_owed_media`.
+
+        The file is not changed. It is treated as untrusted: a bad entry is
+        refused, never raised.
+
+        Returns:
+            ``{"items": [...], "expired_items": [...], "total": n, "saved": n,
+            "expired": n, "refused": n, "complete": bool}``. Both lists have the
+            saved keys, ``path`` and ``member_dir`` as ``Path`` below
+            ``output_dir``; entries saved twice are returned twice. ``total`` counts
+            the entries of the file, ``saved`` those whose file is already on disk
+            (in neither list), ``expired`` those in ``expired_items``. ``refused``
+            counts the entries that are malformed, whose ``path`` or ``member_dir``
+            is absolute, holds ``..`` or resolves (links followed) to somewhere not
+            below ``output_dir/messages``, whose ``path`` is not below its
+            ``member_dir``, or whose folder cannot exist (a file in the way, or
+            checking it fails). ``complete`` is False when an entry was refused, or
+            the file does not say ``"complete": true``, or a member that has a cursor
+            hold now has another one in ``sync_state`` than the file was saved with (a
+            sync ran since).
+            Without a list (no file, or it cannot be read, is not such a document
+            or has another version: ``owed_media_unreadable`` with a ``reason``)
+            both lists are empty, the counts zero and ``complete`` True. Blocking
+            (looks at the disk).
+        """
+        result: dict[str, Any] = {
+            "items": [],
+            "expired_items": [],
+            "total": 0,
+            "saved": 0,
+            "expired": 0,
+            "refused": 0,
+            "complete": True,
+        }
+        try:
+            with open(self.output_dir / self.OWED_MEDIA_FILE, encoding="utf-8") as f:
+                document = json.load(f)
+        except FileNotFoundError:
+            return result
+        except (OSError, ValueError, RecursionError) as e:
+            reason = "read_error" if isinstance(e, OSError) else "not_json"
+            logger.warning("owed_media_unreadable", reason=reason, error_type=type(e).__name__)
+            return result
+        if not isinstance(document, dict) or document.get("version") != 1:
+            reason = "version" if isinstance(document, dict) else "not_an_object"
+            logger.warning("owed_media_unreadable", reason=reason)
+            return result
+        entries = document.get("items")
+        if not isinstance(entries, list):
+            logger.warning("owed_media_unreadable", reason="no_item_list")
+            return result
+
+        result["total"] = len(entries)
+        messages_root = self.output_dir.resolve() / "messages"
+        for entry in entries:
+            item = self._owed_item(entry, messages_root)
+            if item is None:
+                result["refused"] += 1
+                continue
+            if media_file_is_present(item["path"]):
+                result["saved"] += 1
+                continue
+            lifetime = url_lifetime_seconds(item["url"])
+            if lifetime is not None and lifetime <= 0:
+                result["expired"] += 1
+                result["expired_items"].append(item)
+                continue
+            result["items"].append(item)
+        holds = document.get("holds")
+        if not isinstance(holds, dict):
+            holds = {}
+        owed = [*result["items"], *result["expired_items"]]
+        keys = set(holds) | {item["state_key"] for item in owed if "state_key" in item}
+        marks = {key: self._hold_mark(key) for key in keys}
+        # Without a hold now there is nothing to release: settle skips the member, and a
+        # later hold has another mark. A member that finished must not spoil the others.
+        stale = sum(1 for key in keys if marks[key][0] is not None and holds.get(key) != marks[key])
+        result["complete"] = result["refused"] == 0 and document.get("complete") is True and not stale
+        if result["complete"]:
+            for key in keys:
+                self._holders[key] = (marks[key], {item["path"] for item in owed if item.get("state_key") == key})
+        else:
+            self._owed_incomplete = True
+        logger.info(
+            "owed_media_loaded",
+            total=result["total"],
+            remaining=len(result["items"]),
+            saved=result["saved"],
+            expired=result["expired"],
+            refused=result["refused"],
+            complete=result["complete"],
+            changed_holds=stale,
+        )
+        return result
+
+    def _owed_item(self, entry: Any, root: Path) -> Optional[dict[str, Any]]:
+        """The queue item of one saved entry, or None when it is malformed or not below ``root``."""
+        if not isinstance(entry, dict) or "timestamp" not in entry:
+            return None
+        url = entry.get("url")
+        if not isinstance(url, str) or not url:
+            return None
+        if not isinstance(entry["timestamp"], (str, type(None))):
+            return None
+        if any(key in entry and not isinstance(entry[key], str) for key in ("media_type", "kind")):
+            return None
+        if "message_id" in entry and (type(entry["message_id"]) is not int or entry["message_id"] < 0):
+            return None
+        # process_media_queue and MediaCursorTracker read message_id of items with these keys.
+        has_member_dir = entry.get("member_dir") is not None
+        if (has_member_dir or "state_key" in entry) and "message_id" not in entry:
+            return None
+        if "state_key" in entry:
+            state_key = entry["state_key"]
+            if not isinstance(state_key, str):
+                return None
+            gid, _, mid = state_key.partition("_")
+            if as_int_id(gid) is None or as_int_id(mid) is None:
+                return None
+        path = self._owed_path(entry.get("path"), root)
+        if path is None:
+            return None
+        item = {**entry, "path": path}
+        if has_member_dir:
+            member_dir = self._owed_path(entry["member_dir"], root)
+            if member_dir is None or not is_contained(path.resolve(), member_dir.resolve(), strict=True):
+                return None
+            item["member_dir"] = member_dir
+        return item
+
+    def _owed_path(self, value: Any, root: Path) -> Optional[Path]:
+        """``output_dir / value`` for a saved relative path, else None.
+
+        None unless it resolves to somewhere below ``root`` and its nearest
+        existing ancestor is a folder.
+        """
+        if not isinstance(value, str) or "\x00" in value:
+            return None
+        relative = Path(value)
+        if relative.anchor or ".." in relative.parts:
+            return None
+        path = self.output_dir / relative
+        try:
+            value.encode("utf-8")  # a lone surrogate cannot name a file
+            # Resolved, so that a link inside the archive cannot lead out of it.
+            if not is_contained(path.resolve(), root, strict=True):
+                return None
+            for parent in path.parents:
+                try:
+                    mode = parent.stat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # not created yet, or below a file: look further up
+                return path if S_ISDIR(mode) else None
+        except (OSError, ValueError, RuntimeError):  # RuntimeError: a link loop
+            return None
+        return None
+
+    def clear_owed_media(self) -> None:
+        """Remove the list saved by :meth:`save_owed_media`, if there is one.
+
+        Also removes the temp files (``media_owed.<8 hex digits>.tmp``, signed URLs
+        too) that a process killed during a save left. A failure is logged
+        (``owed_media_not_cleared``), not raised. Once the list is gone, a later
+        save can say ``complete`` True again (see :meth:`load_owed_media`).
+        """
+        target = self.output_dir / self.OWED_MEDIA_FILE
+
+        def remove(file: Path) -> bool:
+            try:
+                file.unlink(missing_ok=True)
+                return True
+            except OSError as e:
+                logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
+                return False
+
+        if remove(target):
+            self._owed_incomplete = False
+        try:
+            # The temp names of _atomic_write_json.
+            leftovers = list(self.output_dir.glob(f"{target.stem}.{'[0-9a-f]' * 8}.tmp"))
+        except OSError as e:
+            logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
+            return
+        for file in leftovers:
+            remove(file)
+
     async def update_message_metadata(self, messages_file: Path, metadata: dict[int, dict[str, Any]]) -> None:
         """
         Update messages.json with extracted media metadata.
@@ -2632,7 +3165,8 @@ class SyncManager:
             metadata: Dict mapping message_id to metadata dict
                       (may contain: width, height, media_duration, is_muted).
 
-        Runs under the file lock (see :meth:`_locked_update`).
+        Runs under the file lock (see :meth:`_locked_update`). A failed write is
+        logged, not raised, except on a full drive (``StorageFullError``).
         """
         if not metadata or not messages_file.exists():
             return
@@ -2654,6 +3188,8 @@ class SyncManager:
             wrote, _ = await asyncio.to_thread(self._locked_update, messages_file, mutate)
             if not wrote:
                 logger.error("Failed to write message metadata", file=_short_path(messages_file))
+        except StorageFullError:
+            raise
         except Exception as e:
             logger.error(
                 "Failed to update message metadata", file=_short_path(messages_file), error_type=type(e).__name__
@@ -2673,7 +3209,8 @@ class SyncManager:
         downloads via ``process_media_queue`` (hardened ``download_file``), then
         re-checks disk truth and writes back dimension metadata.
 
-        Returns ``{"repaired", "failed", "still_missing"}``.
+        Returns ``{"repaired", "failed", "still_missing"}``. Raises
+        ``StorageFullError`` when the drive is full.
         """
         report = {"repaired": 0, "failed": 0, "still_missing": 0}
         if not missing:

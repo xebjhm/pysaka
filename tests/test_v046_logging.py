@@ -5,6 +5,7 @@ import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from conftest import stream_response
 from structlog.testing import capture_logs
 
 from pysaka import ApiError, roster
@@ -464,10 +465,7 @@ async def test_download_ultimately_failed_logs_reason_for_non_exceptions(
 ):
     """A failure that is not an exception is logged as ``reason``; ``error_type``
     only ever holds an exception type name."""
-    resp = mock_session.get.return_value.__aenter__.return_value
-    resp.status = status
-    resp.read = AsyncMock(return_value=body)
-    resp.headers = {}
+    mock_session.get.return_value.__aenter__.return_value = stream_response(body, status)
     with capture_logs() as logs:
         assert (
             await client.download_file(

@@ -3,7 +3,9 @@
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+from conftest import stream_response
 from structlog.testing import capture_logs
 
 from pysaka.client import Client, Group
@@ -182,14 +184,16 @@ def test_numeric_string_message_ids_are_stored_as_ints(manager):
     assert processed[0]["media_file"] == str((member_dir / "picture" / "8.jpg").relative_to(manager.output_dir))
 
 
-class _Resp:
-    def __init__(self, status, body=b"", headers=None):
-        self.status = status
-        self._body = body
-        self.headers = headers or {}
+_MEDIA_KWARGS = {
+    "allow_redirects": False,
+    "timeout": aiohttp.ClientTimeout(total=None, sock_connect=30.0, sock_read=60.0),
+}
 
-    async def read(self):
-        return self._body
+
+def _Resp(status, body=b"", headers=None):
+    resp = stream_response(body, status)
+    resp.headers = headers or {}
+    return resp
 
 
 class _Ctx:
@@ -225,7 +229,7 @@ async def test_download_upgrades_http_to_https(tmp_path):
     session = _session(_Resp(200, b"JPEG"))
     ok = await _client().download_file(session, "http://cdn.example.com/a.jpg", tmp_path / "a.jpg")
     assert ok is True
-    session.get.assert_called_once_with("https://cdn.example.com/a.jpg", allow_redirects=False)
+    session.get.assert_called_once_with("https://cdn.example.com/a.jpg", **_MEDIA_KWARGS)
 
 
 @pytest.mark.asyncio
@@ -411,7 +415,7 @@ async def test_three_redirect_hops_then_200_succeeds(tmp_path):
     ok = await _client().download_file(session, "https://cdn.example.com/a.jpg", tmp_path / "a.jpg")
     assert ok is True
     assert session.get.call_count == 4
-    assert all(c.kwargs == {"allow_redirects": False} for c in session.get.call_args_list)
+    assert all(c.kwargs == _MEDIA_KWARGS for c in session.get.call_args_list)
 
 
 @pytest.mark.asyncio

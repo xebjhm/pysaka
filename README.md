@@ -230,6 +230,7 @@ variables:
 - `SessionExpiredError`: Session invalidated server-side (e.g., logged in from another device).
 - `RefreshFailedError`: The token refresh was refused or failed on every available path; log in again.
 - `NoSecureKeyringError`: This computer has no secure keyring and the plaintext fallback is not allowed (`pysaka.credentials`).
+- `StorageFullError`: The drive that holds the output is full or the user's quota is used up; free space and sync again.
 - `BlogListError`: A blog or member list could not be read to its end (`reason`: refused, unreadable or network); a subclass of `ApiError`.
 - `BlogDetailError`: The page of one post could not be read; a subclass of `ValueError`.
 - `CredentialStoreError`: A strict credential call could not read or change the store.
