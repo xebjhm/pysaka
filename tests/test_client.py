@@ -539,6 +539,43 @@ async def test_get_messages_missing_continuation_after_cursor_is_clean_end(clien
 
 
 @pytest.mark.asyncio
+async def test_get_messages_reads_rows_that_share_the_cursor_timestamp_across_pages(client, mock_session):
+    """The cursor is inclusive: when the last row of a page has exactly its timestamp,
+    another row with that timestamp may open the next page. Stopping there would let
+    the caller move its cursor past that row without ever having read it."""
+    first = _page(300, 200, 10)  # ids 300..101
+    cursor = first[-1]["published_at"]
+    client.fetch_json = AsyncMock(
+        side_effect=[
+            {"messages": first, "continuation": "tok1"},
+            {
+                "messages": [
+                    {"id": 100, "published_at": cursor},
+                    {"id": 99, "published_at": "2026-01-09T00:00:00Z"},
+                ],
+                "continuation": "tok2",
+            },
+        ]
+    )
+
+    msgs = await client.get_messages(mock_session, group_id=1, since_ts=cursor, page_delay=0)
+    assert [m["id"] for m in msgs] == list(range(100, 301))
+    assert client.fetch_json.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_messages_page_ending_at_the_cursor_without_continuation_is_clean_end(client, mock_session):
+    """A full page whose oldest row has exactly the cursor's timestamp and that carries
+    no continuation ends the fetch: no error and no ``order=asc`` probe."""
+    rows = _page(300, 200, 10)
+    client.fetch_json = AsyncMock(side_effect=[{"messages": rows, "continuation": None}])
+
+    msgs = await client.get_messages(mock_session, group_id=1, since_ts=rows[-1]["published_at"])
+    assert len(msgs) == 200
+    assert client.fetch_json.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_get_messages_does_not_clear_unread_by_default(client, mock_session):
     """Syncing must NOT clear the user's unread badge on the official mobile app.
 

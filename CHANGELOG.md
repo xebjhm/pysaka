@@ -67,6 +67,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Downloads that run at the same time for one path now each write their own
   temp file (`<name>.part`, then `<name>.<hex>.part`), so one can no longer
   damage or remove the other's file.
+- `SyncManager.update_sync_state` called without `release_ts` removes an
+  existing hold (`media_hold_release_ts`) of that member.
+- The `item_callback` of `SyncManager.process_media_queue` is not called for an
+  item that ends in `StorageFullError`. Before, a full drive was an ordinary
+  failure and gave `False`.
+- `SyncManager.reconcile_member_media` raises `StorageFullError` on a full drive.
+  Before, it counted the file as `failed`.
+
+### Fixed
+- `Client.get_messages` no longer misses a message that has exactly the
+  timestamp of `since_ts` but is on the next page. Before, paging stopped at the
+  first page whose oldest message had that timestamp; now it reads on, which can
+  take one more request.
 
 ## [0.5.2] - 2027-01-01
 

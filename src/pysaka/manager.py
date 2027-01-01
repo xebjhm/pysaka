@@ -1138,7 +1138,13 @@ class SyncManager:
             progress_callback: Optional callback for progress updates.
             prefetched_messages: Pre-fetched group timeline messages. When
                 provided, the API call is skipped and messages are filtered
-                from this list instead (using this member's own last_id).
+                from this list instead (using this member's own cursor). The
+                list must hold every room message at or after
+                ``get_last_ts(group_id, member_id)`` for EVERY member synced
+                from it, including authors who are not in the caller's member
+                list (graduated members, the official account): a window that
+                starts later moves that member's cursor past older rows whose
+                media is still missing.
             on_new_messages: Optional ``callback(member_info, new_messages)``
                 (sync or async) called once after a successful write when at
                 least one message was not on disk before. Not called during
@@ -2171,7 +2177,8 @@ class SyncManager:
             # A hold of an earlier sync says nothing about the rows read now. If this sync
             # stops before update_sync_state, its queue must not release that hold: a row
             # that failed to normalize queued no media.
-            (self.sync_state.get(state_key) or {}).pop("media_hold_release_ts", None)
+            if (self.sync_state.get(state_key) or {}).pop("media_hold_release_ts", None) is not None:
+                logger.info("media_cursor_hold", state_key=state_key, queued=len(queued_paths), held=False)
 
             member_block = {
                 "id": mid,
@@ -2267,6 +2274,8 @@ class SyncManager:
                     newest_ts = earliest_pending_media_ts
             self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts, release_ts=release_ts)
             self._holders[state_key] = (self._hold_mark(state_key), queued_paths)
+            if release_ts is not None:
+                logger.info("media_cursor_hold", state_key=state_key, queued=len(queued_paths), held=True)
 
             if on_new_messages is not None and new_msgs and not recovering and not ignore_cursor:
                 member_info = {
@@ -2663,7 +2672,8 @@ class SyncManager:
             item_callback: Optional ``(ok)`` callback (sync or async), called
                 once per item: ``True`` after a successful download, ``False``
                 after a failed one or when the item is refused (see below), so a
-                caller can count processed items.
+                caller can count processed items. Not called for an item that
+                ended in ``StorageFullError``.
             run: Optional :class:`MediaRun` of the sync this call belongs to: the
                 same object for every call of one sync of this manager (one per
                 ``SyncManager`` and sync), given to :meth:`settle_media_run`

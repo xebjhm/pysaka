@@ -1252,6 +1252,9 @@ class Client:
             as the start of the timeline when the room's first message (probed
             with ``order=asc``) has the smallest id among the collected
             messages; merely being collected is not enough.
+            Messages published at the cursor's own timestamp are included: paging
+            goes on past a page whose oldest message has exactly that timestamp,
+            if the page carries a continuation.
             Rows whose ``id`` is not an integer (or the ASCII digits of one) are
             dropped and counted in a ``Timeline ids refused`` warning; every
             returned row's ``id`` is an ``int``. The page's oldest timestamp
@@ -1406,10 +1409,12 @@ class Client:
                     else:
                         progress_callback(oldest_in_batch, len(all_messages))
 
-                # Stop condition: oldest message in this batch is older than cursor
+                # Stop condition: oldest message in this batch is older than cursor. Not
+                # on equality: the cursor is inclusive (see the filter below), and the
+                # next page may hold more messages with the cursor's timestamp.
                 if effective_ts:
                     oldest_timestamp = oldest_in_batch or ""
-                    if oldest_timestamp and oldest_timestamp <= effective_ts:
+                    if oldest_timestamp and oldest_timestamp < effective_ts:
                         break
 
                 current_continuation = data.get("continuation")

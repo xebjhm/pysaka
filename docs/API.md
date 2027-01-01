@@ -165,6 +165,8 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   and counted in one `Timeline ids refused` warning (`group_id`, `count`) logged on every exit, including when a later page fails;
   every returned row's `id` is an `int`. The page's oldest timestamp (the
   `progress_callback` date and the cursor stop) is read from its last kept row.
+  Messages published at the cursor's own timestamp are included: paging goes on past a page whose
+  oldest message has exactly that timestamp, if the page carries a continuation.
   A partial last
   page (no continuation, or one echoing its continuation) is the start of the
   timeline, on a full fetch (neither `since_ts` nor `since_id`) as before the
@@ -207,6 +209,8 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   or cancelled download removes its own temp file. A `.part` left by a killed process is never treated as
   downloaded: `<filepath>.part` is overwritten by the next download, one with hex digits stays on disk. On a file
   system without `fsync` support (`EINVAL`, `ENOTSUP`) the sync is skipped and `fsync_unsupported` is logged.
+- **One process per output folder**: the temp-file bookkeeping is per process, so two processes that download
+  into the same folder can damage a file.
 - **Timeouts**: each request fails after 30 s without a connection or 60 s without a byte
   (`MEDIA_CONNECT_TIMEOUT`, `MEDIA_READ_TIMEOUT` in `pysaka.config`), and is then retried. There is no total
   limit, and the session's own timeout does not apply.
@@ -413,6 +417,10 @@ Sync one member's messages, queue their media, and archive the member's profile 
   separately after syncing all members.
 - **prefetched_messages**: (Optional) A pre-fetched group timeline. When given,
   the per-member API call is skipped and messages are filtered from this list.
+  The list must hold every room message at or after `get_last_ts(group_id, member_id)` for **every** member
+  synced from it, including authors who are not in the caller's member list (graduated members, the
+  official account): a window that starts later moves that member's cursor past older rows whose media
+  is still missing.
 - **on_new_messages**: (Optional) `callback(member_info, new_messages)`, sync or
   async, called once after a successful write when messages that were not on
   disk before were added. `member_info` has `group_id`, `group_name`,
@@ -623,8 +631,8 @@ Download every media item in `queue` and extract media metadata.
   exist on the server (404, 410) or whose URL is refused is counted in `sync_state.json`; see
   `given_up_media`.
 - **item_callback**: Optional `(ok: bool)` callback (sync or async), called once
-  per item including refused and failed ones; one that raises is logged and
-  never stops the queue.
+  per item including refused and failed ones, but not for an item that ended in
+  `StorageFullError`; one that raises is logged and never stops the queue.
 - **concurrency**: Deprecated and ignored — concurrency is governed by the
   caller's session/pool wrapper.
 - **run**: Optional `pysaka.MediaRun` of the sync this call belongs to; pass the
@@ -791,7 +799,10 @@ manager.clear_owed_media()
   value answers 403, and a link that is merely old must not be counted towards "given up".
 - `clear_owed_media` removes the file, and the temp files a killed process left; a missing file is fine,
   and a failure is only logged.
-- All three block: they read or write the disk.
+- All three block: they read or write the disk. `load_owed_media` and `save_owed_media` do file system
+  work per entry, so call them through `asyncio.to_thread`, and only while no sync of this manager is
+  running: load before the first `sync_member` starts, save after the last one has returned and before the
+  downloads start.
 
 #### `url_lifetime_seconds(url: str, now: float = None) -> Optional[int]`
 `from pysaka import url_lifetime_seconds`. Seconds until the `Expires` query value (epoch seconds) of a

@@ -92,6 +92,29 @@ async def test_window_closed_while_loading_reports_closed(playwright):
     assert reasons == ["closed"]
 
 
+async def test_window_closed_while_loading_reports_closed_before_the_close_event(playwright):
+    """The load may raise before Playwright delivers the close event."""
+    *_, page, _handlers = playwright
+    page.goto.side_effect = RuntimeError("Target page, context or browser has been closed")
+    page.is_closed.return_value = True
+
+    result, reasons = await _login()
+
+    assert result is None
+    assert reasons == ["closed"]
+
+
+async def test_page_that_cannot_tell_whether_it_is_closed_counts_as_open(playwright):
+    *_, page, _handlers = playwright
+    page.goto.side_effect = RuntimeError("net::ERR_INTERNET_DISCONNECTED")
+    page.is_closed.side_effect = RuntimeError("dead page object")
+
+    result, reasons = await _login_that_times_out()
+
+    assert result is None
+    assert reasons == ["offline"]
+
+
 async def test_timeout_when_the_wait_runs_out(playwright):
     result, reasons = await _login_that_times_out()
 

@@ -11,7 +11,7 @@ import pysaka.manager as manager_module
 from pysaka.client import Client, Group
 from pysaka.config import MEDIA_GIVE_UP_TRIES
 from pysaka.exceptions import StorageFullError
-from pysaka.manager import MediaCursorTracker, SyncManager
+from pysaka.manager import MediaCursorTracker, MediaRun, SyncManager
 
 GROUP = {"id": 7, "name": "架空 花子"}
 MEMBER = {"id": 42, "name": "架空 花子"}
@@ -89,6 +89,19 @@ async def test_next_sync_removes_a_hold_that_no_longer_applies(manager):
     assert await _sync(manager, ROWS) == []
     assert manager.sync_state[KEY]["last_sync_ts"] == T3
     assert "media_hold_release_ts" not in manager.sync_state[KEY]
+
+
+async def test_recorded_and_dropped_holds_are_logged(manager):
+    with capture_logs() as logs:
+        queue = await _sync(manager, ROWS)
+    line = {"event": "media_cursor_hold", "log_level": "info", "state_key": KEY}
+    assert [e for e in logs if e["event"] == "media_cursor_hold"] == [{**line, "queued": 2, "held": True}]
+
+    _land(*queue)
+    with capture_logs() as logs:
+        await _sync(manager, ROWS)
+        await _sync(manager, ROWS)  # nothing held any more: no line
+    assert [e for e in logs if e["event"] == "media_cursor_hold"] == [{**line, "queued": 0, "held": False}]
 
 
 async def test_all_media_on_disk_releases_the_cursor_to_the_newest(manager):
@@ -296,6 +309,42 @@ async def test_file_given_up_by_the_media_queue_releases_the_cursor_in_the_same_
 
     assert manager.sync_state[KEY]["last_sync_ts"] == T2
     assert [item["message_id"] for item in manager.given_up_media()] == [1]
+
+
+async def test_file_that_answers_403_releases_the_cursor_at_the_settle_after_the_run(manager, time_machine):
+    """The order of docs/API.md: download, settle, ``settle_media_run``, settle the whole queue."""
+
+    async def download(session, url, path, timestamp):
+        if path.name.startswith("1."):
+            return False
+        path.write_bytes(b"JPEG")
+        return True
+
+    manager.client.download_file = AsyncMock(side_effect=download)
+    manager.client.take_unavailable_reason = MagicMock(
+        side_effect=lambda path, *, include_conditional=False: "http_403" if include_conditional else None
+    )
+    newest = "2026-01-20T00:00:00Z"
+    rows = [_photo(1, T1), _text(99, newest)]
+
+    for n in range(MEDIA_GIVE_UP_TRIES):
+        time_machine.move_to(START + timedelta(days=n), tick=False)
+        rows.append(_photo(10 + n, f"2026-01-{10 + n}T00:00:00Z"))  # the file this run fetches
+        queue = await _sync(manager, rows)
+        assert sorted(item["message_id"] for item in queue) == [1, 10 + n]
+        tracker, run = MediaCursorTracker(manager, queue), MediaRun()
+
+        await manager.process_media_queue(MagicMock(), queue, run=run)
+        assert tracker.settle(queue) == {"advanced": 0, "released": 0, "held": 1}  # a 403 is only held so far
+        assert manager.settle_media_run(run) == {"held": 1, "fetched": 1, "counted": 1}
+
+        last = n == MEDIA_GIVE_UP_TRIES - 1
+        assert tracker.settle(queue) == {"advanced": int(last), "released": int(last), "held": int(not last)}
+        assert manager.sync_state[KEY]["last_sync_ts"] == (newest if last else T1)
+
+    assert "media_hold_release_ts" not in manager.sync_state[KEY]
+    assert [(item["message_id"], item["reason"]) for item in manager.given_up_media()] == [(1, "http_403")]
+    assert await _sync(manager, rows) == []
 
 
 async def test_file_older_than_the_cursor_does_not_hold_it_after_a_history_scan(manager):

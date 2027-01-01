@@ -225,6 +225,9 @@ class BrowserAuth:
                 logger.debug(f"Navigated to auth URL: {target_url}")
             except Exception as e:
                 # Closing the window makes a pending load raise too; that is not a failed load.
+                # The load may raise before the close event arrives, so ask the page as well.
+                if BrowserAuth._page_is_closed(page):
+                    handle_close()
                 navigation_failed = not page_closed
                 # Only the type: Playwright quotes the full URL, which may hold a sign-in code.
                 logger.warning("Login navigation failed (ignoring)", error_type=type(e).__name__)
@@ -291,6 +294,14 @@ class BrowserAuth:
                 except Exception as callback_err:
                     logger.warning("Login failure callback failed", error_type=type(callback_err).__name__)
             return None
+
+    @staticmethod
+    def _page_is_closed(page: Any) -> bool:
+        """True when the page says it is closed; False when it cannot tell."""
+        try:
+            return page.is_closed() is True
+        except Exception:
+            return False
 
     @staticmethod
     async def refresh_token_headless(
