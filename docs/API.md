@@ -671,12 +671,51 @@ manager.settle_media_run(run)                       # once, after the last call
 - It changes and saves the sync state: call it from the event loop, not from a worker
   thread.
 
+#### `MediaCursorTracker(manager: SyncManager, queue: list)` and `settle(processed: list) -> dict`
+`sync_member` holds a member's cursor at the oldest message whose media it queued, so that an
+interrupted download is asked for again. The cursor is inclusive: the next sync reads the message at
+the cursor again, and everything after it. A tracker moves the cursor forward as the files arrive;
+without one it stays held until the next sync, which then reads that whole stretch again.
+
+```python
+from pysaka import MediaCursorTracker
+
+tracker = MediaCursorTracker(manager, queue)        # after the last sync_member, whole queue
+for chunk in chunks:                                # parts of the same queue
+    metadata = await manager.process_media_queue(session, chunk, run=run)
+    for member_dir, by_id in metadata.items():
+        await manager.update_message_metadata(member_dir / "messages.json", by_id)
+    tracker.settle(chunk)
+manager.settle_media_run(run)
+tracker.settle(queue)                               # files that the line above gave up
+```
+
+- A processed item stops holding when its file is on disk or was given up (see `given_up_media`). An item
+  that failed otherwise, or that was not processed yet, keeps holding.
+- For each member in `processed`, the cursor is raised to the oldest timestamp still holding, at most to
+  the value it would have had without queued media (never past a message that failed to normalize), and
+  is never lowered. That value is `media_hold_release_ts` in the member's `sync_state.json` entry; it
+  exists only while media holds the cursor back. Versions before 0.5.3 ignore it.
+- Left alone: items without `state_key`, members without `media_hold_release_ts`, and members that
+  another sync has read since the tracker was created and whose `media_hold_release_ts` it changed
+  (debug `media_cursor_skipped`).
+- Create one tracker per manager and sync, from the **whole** queue: a file the tracker does not know
+  cannot hold a cursor.
+- Write the metadata of a chunk before settling it, as above: the next sync may not read those messages
+  again.
+- **Returns**: `{"advanced": n, "released": n, "held": n}`, counting members: cursors raised, holds
+  removed, and members of `processed` still held. Logs `media_cursor_settled` with these counts and
+  saves `sync_state.json` once when a cursor or a hold changed.
+- **Raises**: `StorageFullError` when the drive is full as the state is saved.
+- It changes and saves the sync state: call it from the event loop, not from a worker thread.
+
 #### `given_up_media() -> list[dict]`
 Media files `sync_member` no longer asks for, and that are still missing. A missing file normally holds
 the member's cursor back, so that it is asked for again at every sync. After
 `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) failed tries, each at least `MEDIA_GIVE_UP_INTERVAL` (20 hours)
 after the last counted one and answered with 404, 410 or a refused URL, the file is given up (warning
-`Media given up`), and the cursor moves on at the next sync. A try answered with 403 counts only
+`Media given up`), and the cursor moves on at the next sync (or at the next
+`MediaCursorTracker.settle` of its item). A try answered with 403 counts only
 through a settled `MediaRun` whose sync downloaded at least one file (see `settle_media_run`). Other
 failures never count.
 - The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing

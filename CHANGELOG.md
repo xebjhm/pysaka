@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `callback` gets `"offline"`, `"closed"`, `"timeout"` or `"error"` before
   `None` is returned. A window closed while the sign-in page is still loading
   gives `"closed"`, not `"offline"`. Without it, `login` returns `None` as before.
+- `pysaka.MediaCursorTracker`: moves a member's cursor forward as the media that
+  held it arrives, so the next sync no longer reads that stretch of the history
+  again. Create one from the whole media queue after the `sync_member` calls and
+  call `settle(chunk)` after each `process_media_queue` call. The cursor stops at
+  the oldest message whose file is neither on disk nor given up, and never passes
+  a message that failed to normalize. Without a tracker the cursor behaves as
+  before. A held member's entry in `sync_state.json` has the new optional key
+  `media_hold_release_ts` (also the keyword `release_ts=` of
+  `SyncManager.update_sync_state`); older versions ignore it.
 
 ### Changed
 - **Breaking:** a full drive now raises `StorageFullError`. Before,

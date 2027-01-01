@@ -15,7 +15,7 @@ from .exceptions import (
     StorageFullError,
 )
 from .logging import configure_logging
-from .manager import MediaRun, SyncManager
+from .manager import MediaCursorTracker, MediaRun, SyncManager
 from .utils import (
     get_jwt_remaining_seconds,
     is_jwt_expired,
@@ -33,6 +33,7 @@ __all__ = [
     "sanitize_name",
     "SyncManager",
     "MediaRun",
+    "MediaCursorTracker",
     "SakaError",
     "AuthError",
     "ApiError",

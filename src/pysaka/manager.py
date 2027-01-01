@@ -149,6 +149,120 @@ class MediaRun:
     held: dict[Path, dict[str, Any]] = field(init=False, default_factory=dict)
 
 
+class MediaCursorTracker:
+    """Moves members' cursors forward as the media that held them arrives.
+
+    :meth:`SyncManager.sync_member` holds a member's cursor at the oldest message whose
+    media it queued, and stores the value to release it to as
+    ``sync_state["<gid>_<mid>"]["media_hold_release_ts"]``. Create one tracker per
+    manager and sync, after its last ``sync_member`` call and from its whole media
+    queue, then call :meth:`settle` with each part of the queue that
+    :meth:`SyncManager.process_media_queue` has worked through. A file that is not in
+    ``queue`` cannot hold a cursor, so a tracker made from a part of the queue would
+    release too early. Without a tracker the cursor stays held until the next sync.
+    """
+
+    def __init__(self, manager: "SyncManager", queue: list[dict[str, Any]]) -> None:
+        """Index the timestamps of the queued items by member; does not look at the disk.
+
+        Args:
+            manager: The manager whose ``sync_member`` calls filled ``queue``.
+            queue: The whole media queue of the sync. Items without ``state_key``
+                (not queued by ``sync_member``) are ignored.
+        """
+        self._manager = manager
+        # state_key -> destination path -> oldest timestamp of the items still holding.
+        self._holding: dict[str, dict[Path, str]] = {}
+        # state_key -> the hold this queue belongs to (see settle).
+        self._release_ts: dict[str, Any] = {}
+        for item in queue:
+            state_key = item.get("state_key")
+            if not state_key:
+                continue
+            timestamp = item.get("timestamp") or ""  # as the cursor block of the sync does
+            holding = self._holding.setdefault(state_key, {})
+            holding[item["path"]] = min(timestamp, holding.get(item["path"], timestamp))
+            self._release_ts[state_key] = (manager.sync_state.get(state_key) or {}).get("media_hold_release_ts")
+
+    def settle(self, processed: list[dict[str, Any]]) -> dict[str, int]:
+        """Move the cursors of the members in ``processed`` as far as their media allows.
+
+        A processed item stops holding when its file is on disk, or when it was given
+        up (the rule by which the next sync would not queue it either, see
+        :meth:`SyncManager.given_up_media`). Every other item keeps holding, also one
+        that was not processed yet. The cursor is raised to the oldest timestamp still
+        holding, at most to ``media_hold_release_ts``, and never lowered. It is
+        inclusive, so the next sync reads the message it stops at again. When nothing
+        holds any more, ``media_hold_release_ts`` is removed. An item older than the
+        cursor does not hold it (a history scan queues such items).
+
+        Left alone: items without ``state_key``, members without
+        ``media_hold_release_ts``, and members whose hold is no longer the one the
+        tracker was created with, because another sync replaced it.
+
+        Call it after the metadata of these items was written
+        (:meth:`SyncManager.update_message_metadata`), since the next sync may not read
+        their messages again. A file held for a 403 is given up by
+        :meth:`SyncManager.settle_media_run` only: settle its item again after that.
+
+        It changes ``sync_state`` and saves it once when something changed: call it from
+        the event loop, not from a worker thread. It looks at the disk at most once per
+        processed item.
+
+        Returns:
+            ``{"advanced": n, "released": n, "held": n}``, counting members: cursors
+            raised, holds removed, and members of ``processed`` still held.
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved; the
+                cursors are then moved in memory only.
+        """
+        manager = self._manager
+        touched: dict[str, dict[Path, str]] = {}
+        for item in processed:
+            state_key = item.get("state_key")
+            if not state_key or state_key not in self._holding:
+                continue
+            holding = touched.setdefault(state_key, self._holding[state_key])
+            path = item["path"]
+            if path in holding and (media_file_is_present(path) or self._is_given_up(item)):
+                del holding[path]
+
+        advanced = released = held = replaced = 0
+        for state_key, holding in touched.items():
+            entry = dict(manager.sync_state.get(state_key) or {})
+            release_ts = entry.get("media_hold_release_ts")
+            if not isinstance(release_ts, str):
+                continue
+            if release_ts != self._release_ts[state_key]:
+                replaced += 1  # its media is in another queue
+                continue
+            cursor = entry.get("last_sync_ts") or ""
+            still_holding = [timestamp for timestamp in holding.values() if timestamp >= cursor]
+            target = min([release_ts, *still_holding])
+            if target > cursor:
+                entry["last_sync_ts"] = target
+                advanced += 1
+            if still_holding:
+                held += 1
+            else:
+                del entry["media_hold_release_ts"]
+                released += 1
+            manager.sync_state[state_key] = entry
+        if replaced:
+            logger.debug("media_cursor_skipped", reason="hold_replaced", count=replaced)
+        if advanced or released:
+            logger.info("media_cursor_settled", advanced=advanced, released=released, held=held)
+            manager.save_sync_state()  # logs its own failure; the next sync then reads more again
+        return {"advanced": advanced, "released": released, "held": held}
+
+    def _is_given_up(self, item: dict[str, Any]) -> bool:
+        """True when the next sync would not queue this item any more, by the rule that sync uses."""
+        message_id = item["message_id"]
+        row = {"id": message_id, "file": item["url"]}
+        return message_id in self._manager._given_up_ids(item["state_key"], [row])
+
+
 class SyncManager:
     """
     Manages synchronization of messages and media for a specific client.
@@ -486,7 +600,14 @@ class SyncManager:
         return await asyncio.to_thread(SyncManager.update_message_fields_sync, messages_file, message_id, fields)
 
     def update_sync_state(
-        self, group_id: int, member_id: int, last_msg_id: int, count: int, last_ts: Optional[str] = None
+        self,
+        group_id: int,
+        member_id: int,
+        last_msg_id: int,
+        count: int,
+        last_ts: Optional[str] = None,
+        *,
+        release_ts: Optional[str] = None,
     ) -> None:
         """
         Update state for a specific member after sync.
@@ -496,7 +617,11 @@ class SyncManager:
             member_id: ID of the member.
             last_msg_id: The highest message ID synced (diagnostic only).
             count: Total message count after merge.
-            last_ts: The newest message's published_at timestamp (primary cursor).
+            last_ts: The primary cursor: the newest message's published_at timestamp,
+                or an older one that the next sync must read again (inclusive).
+            release_ts: When queued media lowered ``last_ts``, the value it would have
+                had otherwise. Stored as ``media_hold_release_ts`` for
+                :class:`MediaCursorTracker`; None removes that key.
         """
         key = f"{group_id}_{member_id}"
         # Merge, don't replace: other features keep their own keys in the entry
@@ -511,6 +636,10 @@ class SyncManager:
                 "last_sync": datetime.now(timezone.utc).isoformat() + "Z",
             }
         )
+        if release_ts is None:
+            entry.pop("media_hold_release_ts", None)
+        else:
+            entry["media_hold_release_ts"] = release_ts
         self.sync_state[key] = entry
         self.save_sync_state()
 
@@ -2026,7 +2155,12 @@ class SyncManager:
                 given_up=self._given_up_ids(state_key, messages),
             )
             for item in media_queue[queued_before:]:
-                item["state_key"] = state_key  # lets process_media_queue count failed tries
+                # Lets process_media_queue count failed tries and MediaCursorTracker find the member.
+                item["state_key"] = state_key
+            # A hold of an earlier sync says nothing about the rows read now. If this sync
+            # stops before update_sync_state, its queue must not release that hold: a row
+            # that failed to normalize queued no media.
+            (self.sync_state.get(state_key) or {}).pop("media_hold_release_ts", None)
 
             member_block = {
                 "id": mid,
@@ -2114,9 +2248,13 @@ class SyncManager:
             # next timestamp-filtered sync re-fetches these messages and re-downloads.
             # Media that is unavailable for good stops doing so once it was given up
             # (see given_up_media): prepare_messages no longer queues it.
+            # MediaCursorTracker moves the cursor on to release_ts as the media lands.
+            release_ts: Optional[str] = None
             if earliest_pending_media_ts is not None and newest_ts is not None:
-                newest_ts = min(newest_ts, earliest_pending_media_ts)
-            self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts)
+                if earliest_pending_media_ts < newest_ts:
+                    release_ts = newest_ts
+                    newest_ts = earliest_pending_media_ts
+            self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts, release_ts=release_ts)
 
             if on_new_messages is not None and new_msgs and not recovering and not ignore_cursor:
                 member_info = {
