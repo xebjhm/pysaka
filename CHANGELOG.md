@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] - 2027-01-01
+
 ### Added
 - `SyncManager.save_owed_media(queue)`, `load_owed_media()` and
   `clear_owed_media()`: keep the media queue on disk (`media_owed.json` in the
@@ -869,7 +871,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure credential storage via system keyring
 - Token refresh without storing plaintext credentials
 
-[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/xebjhm/pysaka/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/xebjhm/pysaka/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/xebjhm/pysaka/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/xebjhm/pysaka/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/xebjhm/pysaka/compare/v0.4.10...v0.5.0
