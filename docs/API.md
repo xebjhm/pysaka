@@ -197,10 +197,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `https://`; every request, the first included, is sent with `allow_redirects=False`. A refused
   redirect (`redirect_<reason>`, `redirect_without_location`, `redirect_limit`)
   returns `False` at once, without retries, and leaves no `.part` file.
+- **Raises**: `StorageFullError` when the drive is full: no further attempt, no `.part` file left.
 
 #### `download_message_media(session, message: dict, output_dir: Path) -> Optional[Path]`
 Download the picture, video or voice file of one message object to
 `<output_dir>/<picture|video|voice>/<message id>.<ext>`. For a whole backup use `SyncManager`.
+- **Raises**: `StorageFullError` when the drive is full.
 - **Returns**: The file's path, or `None` when the message has no media, its `id` is not an integer or the
   download failed.
 
@@ -438,6 +440,9 @@ Sync one member's messages, queue their media, and archive the member's profile 
   itself fails (`OSError`, e.g. a file locked on Windows), a warning with group id, member id and
   error type is logged and `sync_member` returns 0: nothing is written, the cursor is untouched and
   profile images are skipped, so the next sync retries the rename.
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` on auth failures, and `StorageFullError`
+  when an archive or state file cannot be written because the drive is full (the profile-image step
+  only logs it).
 
 #### `update_message_fields(messages_file: Path, message_id: int, fields: dict) -> bool` (async, static) / `update_message_fields_sync(messages_file, message_id, fields) -> bool` (blocking, static)
 Set fields on one message under the file's lock. Use this for every local edit of `messages.json`
@@ -448,7 +453,8 @@ except `width`, `height`, `media_duration`, `is_muted` and `media_file` (`_LOCAL
 which are carried over when the fresh record lacks them. The blocking form is for callers
 already in a worker thread; the async form runs it in a thread. `message_id` is compared as-is with
 the stored ids, so pass an `int`. Returns False if the file is missing, the id is absent or the write
-failed. Raises `ValueError` if the file is unreadable JSON and `OSError` on read errors.
+failed. Raises `ValueError` if the file is unreadable JSON, `OSError` on read errors and
+`StorageFullError` when the drive is full.
 
 #### `archive_profile_images(session, group: dict, member: dict, member_dir: Path) -> dict`
 Download the current list icon (`group.thumbnail`), chat icon (`member.thumbnail`) and call-screen
@@ -495,7 +501,7 @@ next call merges the pre-subscription messages again. Never moves the cursor and
 - **media_queue**: (Optional) A caller-owned list. The media items are then appended to it, in the
   `sync_member` format, instead of being downloaded here, and `past_backfilled_at` waits for
   `finalize_deferred_media` when something was queued. Call it at most once per member before that.
-- **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. `OSError` (and other
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` / `StorageFullError` propagate. `OSError` (and other
   unexpected errors) after the fetch can propagate too, so wrap the call. These do not raise and
   leave the flag unset: a failed fetch (a warning is logged, returns 0) and, when the member has
   past messages to merge, a `messages.json` that is unreadable JSON or not a JSON object (left
@@ -536,7 +542,7 @@ before that.
 (`letters/<id>.<ext>`) or `None` for a letter without an image; `width`/`height` are the card
 thumbnail's size. Returns the number of letters that were not in `letters.json` before (all of them after a corrupt or
 missing file).
-- **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. A failed fetch does not raise:
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` / `StorageFullError` propagate. A failed fetch does not raise:
   it logs and returns 0 (a corrupt `letters.json` is already set aside by then, so the next call
   rebuilds it). A failed folder rename does not raise either: a warning with group id, member id
   and error type is logged and 0 returned, nothing is written and the letters cursor is untouched.
@@ -550,6 +556,7 @@ only where every queued file is on disk; the rest is tried again by the next syn
 kept in memory only, so a run that never calls it leaves them for the next sync.
 - **Returns**: `{"backfill_marked", "letters_marked", "still_pending", "saved"}`: three counts, and whether
   `sync_state.json` was saved (`True` also when nothing had to be saved).
+- **Raises**: `StorageFullError` when the drive is full at that save.
 
 #### `archive_account_profile(session) -> dict`
 Archive the account's own nickname and avatar for this service. Writes
@@ -598,6 +605,8 @@ Download every media item in `queue` and extract media metadata.
   `{message_id: metadata}`, where `metadata` may contain `width`, `height`,
   `media_duration`, and `is_muted`. Feed the per-member slice to
   `update_message_metadata` to persist it.
+- **Raises**: `StorageFullError` when the drive is full. It is raised after every item has finished and
+  `sync_state.json` was saved; items that failed for this are not counted as unavailable.
 
 #### `MediaRun()` and `settle_media_run(run: MediaRun) -> dict`
 A file that keeps answering 403 is counted towards "given up" only in a sync that
@@ -656,6 +665,7 @@ per-file lock as `update_message_fields` and `sync_member`).
 - **messages_file**: Path to the member's `messages.json` (not the member dir).
 - **metadata**: `{message_id: {width?, height?, media_duration?, is_muted?}}`,
   typically one member's slice of the `process_media_queue` result.
+- **Raises**: `StorageFullError` when the drive is full; other write failures are only logged.
 
 #### `scan_member_media(member_dir: Path) -> dict`
 Offline scan of a member's `messages.json` for missing media (no network).
@@ -677,11 +687,14 @@ then re-check disk truth and persist any new dimension metadata.
 - **timeline_messages**: A freshly fetched member/group timeline supplying new
   signed URLs keyed by `message_id`.
 - **Returns**: `{"repaired": int, "failed": int, "still_missing": int}`.
+- **Raises**: `StorageFullError` when the drive is full.
 
 #### `save_sync_state() -> bool`
 Write `sync_state.json` atomically. Returns `True` on success, `False` when the write failed or was
 refused because `sync_state_problem` is `"unreadable"` (the
 failure is logged; the in-memory state is unchanged).
+Raises `StorageFullError` when the drive is full; the file keeps its previous content. Every method
+that saves the state (`settle_media_run` and `mark_history_scanned` included) raises it too.
 
 #### `sync_state_problem: Optional[Literal["unreadable", "corrupt"]]`
 What happened to an existing `sync_state.json` at the last load (on construction, or
@@ -1125,6 +1138,23 @@ try:
 except RefreshFailedError:
     # Unexpected failure - consider reporting
     print("Refresh failed unexpectedly. Please log in again.")
+```
+
+### `StorageFullError`
+Subclass of `SakaError`. The drive that holds the output has no space left, or the user's quota is used up
+(`ENOSPC`, `EDQUOT`, Windows error 112). Raised instead of the ordinary failure result by
+`Client.download_file` (without further attempts) and by the `SyncManager` calls that download media or write
+archive or state files. The file being written keeps its previous content and no partial file is left; the
+original `OSError` is `__cause__`. Free space, then sync again. `archive_account_profile` and the profile-image
+step of `sync_member` are best-effort and only log it.
+
+```python
+from pysaka import StorageFullError
+
+try:
+    await manager.process_media_queue(session, queue)
+except StorageFullError:
+    print("The drive is full.")
 ```
 
 ### `NoSecureKeyringError`

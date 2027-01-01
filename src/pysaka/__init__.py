@@ -5,7 +5,15 @@ from .config import (
     MEDIA_DOWNLOAD_CONCURRENCY_INITIAL,
 )
 from .credentials import get_auth_dir, get_user_data_dir
-from .exceptions import ApiError, AuthError, RateLimitedError, RefreshFailedError, SakaError, SessionExpiredError
+from .exceptions import (
+    ApiError,
+    AuthError,
+    RateLimitedError,
+    RefreshFailedError,
+    SakaError,
+    SessionExpiredError,
+    StorageFullError,
+)
 from .logging import configure_logging
 from .manager import MediaRun, SyncManager
 from .utils import (
@@ -31,6 +39,7 @@ __all__ = [
     "RateLimitedError",
     "SessionExpiredError",
     "RefreshFailedError",
+    "StorageFullError",
     "get_user_data_dir",
     "get_auth_dir",
     "configure_logging",

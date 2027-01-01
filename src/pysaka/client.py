@@ -19,7 +19,15 @@ import aiohttp
 import structlog
 
 from .credentials import get_token_manager
-from .exceptions import ApiError, AuthError, RateLimitedError, RefreshFailedError, SessionExpiredError
+from .exceptions import (
+    ApiError,
+    AuthError,
+    RateLimitedError,
+    RefreshFailedError,
+    SessionExpiredError,
+    StorageFullError,
+    is_disk_full,
+)
 from .net_policy import as_int_id, media_url_refusal, secure_media_url
 from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is_present
 
@@ -1481,6 +1489,10 @@ class Client:
             When the last answer said the file does not exist (404, 410) or the
             URL was refused, :meth:`take_unavailable_reason` tells which; it
             tells a last answer of 403 only when asked for it.
+
+        Raises:
+            StorageFullError: the drive is full. No further attempt is made and
+                the ``*.part`` file is removed.
         """
         self._unavailable_media.pop(filepath, None)
         if not url:
@@ -1526,6 +1538,11 @@ class Client:
                     os.replace(tmp, filepath)
                     return True
             except Exception as e:  # noqa: BLE001 - transient network errors are retried
+                if is_disk_full(e):  # another attempt cannot succeed
+                    with contextlib.suppress(OSError):
+                        tmp.unlink(missing_ok=True)
+                    logger.error("storage_full", where="download")
+                    raise StorageFullError() from e
                 # str(e) can embed the signed URL, so only the exception type is kept.
                 last_err, last_err_is_type = type(e).__name__, True
                 logger.warning("Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1)
@@ -1573,6 +1590,9 @@ class Client:
 
         Returns:
             Path to the downloaded file, or None if no media/download failed.
+
+        Raises:
+            StorageFullError: the drive is full (see :meth:`download_file`).
         """
         raw_type = message.get("type")
         msg_type = "text"
@@ -1607,6 +1627,8 @@ class Client:
 
             if await self.download_file(session, media_url, filepath):
                 return filepath
+        except StorageFullError:
+            raise
         except Exception as e:
             logger.error("Message media download error", error_type=type(e).__name__)
 

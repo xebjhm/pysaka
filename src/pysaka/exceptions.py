@@ -1,4 +1,9 @@
+import errno
 from typing import Optional
+
+# EDQUOT (a user's quota is used up) does not exist on every platform.
+_DISK_FULL_ERRNOS = tuple(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if n is not None)
+_WINDOWS_ERROR_DISK_FULL = 112
 
 
 class SakaError(Exception):
@@ -78,3 +83,23 @@ class RefreshFailedError(AuthError):
     """
 
     pass
+
+
+class StorageFullError(SakaError):
+    """The drive that holds the output has no space left (or the quota is used up).
+
+    Raised by a media download and by a write of an archive or state file, instead
+    of the ordinary failure result: nothing else can be written until space is
+    freed. The file being written keeps its previous content, and the original
+    ``OSError`` is ``__cause__``.
+    """
+
+    def __init__(self, message: str = "No space left on the output drive"):
+        super().__init__(message)
+
+
+def is_disk_full(exc: BaseException) -> bool:
+    """True for an ``OSError`` that says the drive or the user's quota is full."""
+    if not isinstance(exc, OSError):
+        return False
+    return exc.errno in _DISK_FULL_ERRNOS or getattr(exc, "winerror", None) == _WINDOWS_ERROR_DISK_FULL

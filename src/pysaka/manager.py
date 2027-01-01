@@ -19,7 +19,7 @@ import structlog
 from . import profile_images, roster
 from .client import Client
 from .config import MEDIA_GIVE_UP_INTERVAL, MEDIA_GIVE_UP_TRIES
-from .exceptions import RefreshFailedError, SessionExpiredError
+from .exceptions import RefreshFailedError, SessionExpiredError, StorageFullError, is_disk_full
 from .media import get_audio_metadata, get_media_dimensions
 from .net_policy import as_int_id, is_contained, media_url_refusal
 from .utils import (
@@ -238,6 +238,9 @@ class SyncManager:
             (``sync_state_problem`` is ``"unreadable"``: writing would replace
             every stored cursor). Both are logged; ``self.sync_state`` in memory
             is unchanged.
+
+        Raises:
+            StorageFullError: the drive is full; the file on disk is unchanged.
         """
         if self.sync_state_problem == "unreadable":
             logger.warning("Sync state not saved", file=_short_path(self.state_file), reason="unreadable_at_load")
@@ -258,6 +261,10 @@ class SyncManager:
 
         Returns True on success, False if the write/replace ultimately failed — so
         callers can avoid advancing persisted state past data that never hit disk.
+
+        Raises:
+            StorageFullError: the drive is full (never reported as False). ``target``
+                keeps its previous content and the temp file is removed.
         """
         tmp = target.with_suffix(f".{uuid.uuid4().hex[:8]}.tmp")
         try:
@@ -270,6 +277,8 @@ class SyncManager:
                     os.replace(tmp, target)
                     return True
                 except OSError as e:
+                    if is_disk_full(e):  # not a file lock: waiting does not help
+                        raise
                     last_err = e
                     # Brief wait for the file lock to release before retrying.
                     if attempt < retries - 1:
@@ -282,6 +291,10 @@ class SyncManager:
             )
             return False
         except Exception as e:
+            if is_disk_full(e):
+                where = "messages" if target.name in ("messages.json", "letters.json") else "state"
+                logger.error("storage_full", where=where)
+                raise StorageFullError() from e
             logger.error("Failed to write file", file=_short_path(target), error_type=type(e).__name__)
             return False
         finally:
@@ -357,6 +370,7 @@ class SyncManager:
         Raises:
             ValueError: the file is unreadable JSON and ``on_corrupt`` is ``"raise"``.
             OSError: reading the file, or renaming it aside, failed.
+            StorageFullError: the write failed because the drive is full.
         """
         with _lock_for(path):
             current: Optional[Any] = None
@@ -389,20 +403,28 @@ class SyncManager:
 
         Caller must hold the file's lock. Returns whether the write succeeded; if
         not, the unreadable file is put back. Raises ``OSError``, with nothing
-        changed, when it cannot be renamed aside.
+        changed, when it cannot be renamed aside, and ``StorageFullError``, after
+        putting the file back, when the drive is full.
         """
         aside = SyncManager._move_corrupt_aside(path)
-        if SyncManager._atomic_write_json(path, data):
+        wrote = False
+        try:
+            wrote = SyncManager._atomic_write_json(path, data)
+        finally:
+            if not wrote:
+                try:
+                    aside.replace(path)
+                except OSError as e:
+                    logger.warning(
+                        "Unreadable JSON file not put back",
+                        file=path.name,
+                        kept_as=aside.name,
+                        error_type=type(e).__name__,
+                    )
+        if wrote:
             logger.info("Unreadable JSON file kept aside by the rebuild", file=path.name, kept_as=aside.name)
             SyncManager._prune_corrupt_copies(path)
-            return True
-        try:
-            aside.replace(path)
-        except OSError as e:
-            logger.warning(
-                "Unreadable JSON file not put back", file=path.name, kept_as=aside.name, error_type=type(e).__name__
-            )
-        return False
+        return wrote
 
     @staticmethod
     def update_message_fields_sync(messages_file: Path, message_id: int, fields: dict[str, Any]) -> bool:
@@ -448,7 +470,8 @@ class SyncManager:
         """Async form of :meth:`update_message_fields_sync` (runs it in a thread).
 
         Same return value, ``message_id`` handling and exceptions (``ValueError``
-        on unreadable JSON, ``OSError`` on read errors).
+        on unreadable JSON, ``OSError`` on read errors, ``StorageFullError`` on a
+        full drive).
         """
         return await asyncio.to_thread(SyncManager.update_message_fields_sync, messages_file, message_id, fields)
 
@@ -660,6 +683,9 @@ class SyncManager:
             a warning ``Room history scan not saved`` is logged, the flag stays
             set in memory (:meth:`history_scanned` is True for this manager), and
             the room is scanned again after a restart.
+
+        Raises:
+            StorageFullError: the drive is full; the flag stays set in memory only.
         """
         key = self._room_state_key(group_id)
         entry = dict(self.sync_state.get(key) or {})
@@ -875,6 +901,7 @@ class SyncManager:
         own separator style; a value that does not start with the old folder, and
         every other field, are left as they are. Runs under the file lock. A failure
         is logged (file and error type) and not raised: the folder is already renamed.
+        Only a full drive raises (``StorageFullError``).
         """
         old_prefix = old_dir.relative_to(self.output_dir).as_posix() + "/"
         new_prefix = new_dir.relative_to(self.output_dir).as_posix()
@@ -1015,6 +1042,11 @@ class SyncManager:
 
         Returns 0 without touching the disk when the group or member id is not an
         integer (``Room ids refused``); numeric-string ids are used as ``int``.
+
+        Raises:
+            SessionExpiredError, RefreshFailedError: auth failures propagate.
+            StorageFullError: an archive or state file could not be written
+                because the drive is full (the profile-image step only logs it).
         """
         checked = self._room_ids(group, member)
         if checked is None:
@@ -1223,6 +1255,7 @@ class SyncManager:
         Raises:
             SessionExpiredError: authentication failed (also
                 ``RefreshFailedError``); the flag is left unset.
+            StorageFullError: the drive is full (a download or a file write).
             OSError: reading or writing ``messages.json`` or its media failed
                 after the fetch (other unexpected errors after the fetch also
                 propagate), so callers should wrap the call. These do not raise
@@ -1414,6 +1447,7 @@ class SyncManager:
 
         Raises:
             SessionExpiredError, RefreshFailedError: auth failures propagate.
+            StorageFullError: the drive is full (a download or a file write).
             OSError: creating the member directory, or file I/O after the fetch,
                 failed (other unexpected errors after the fetch also propagate),
                 so callers should wrap the call. A failed fetch does not raise: it
@@ -1627,6 +1661,10 @@ class SyncManager:
             ``still_pending`` counts entries left incomplete; ``saved`` is
             False only when a needed ``sync_state`` write failed (the new
             values then stay in memory for this run only).
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved; the
+                new values stay in memory for this run only.
         """
         report: dict[str, Any] = {"backfill_marked": 0, "letters_marked": 0, "still_pending": 0}
         changed = False
@@ -2074,9 +2112,9 @@ class SyncManager:
 
             return len(processed)
 
-        except (SessionExpiredError, RefreshFailedError):
-            # Auth failure is not "no new messages" — propagate so the caller
-            # can prompt re-login instead of reporting a successful empty sync.
+        except (SessionExpiredError, RefreshFailedError, StorageFullError):
+            # Neither is "no new messages": propagate so the caller can prompt
+            # re-login (or report the full drive) instead of a successful empty sync.
             raise
         except Exception as e:
             # Only the type: the exception text (or its traceback) may quote message content.
@@ -2487,6 +2525,11 @@ class SyncManager:
         Returns:
             Dict mapping member_dir to {message_id: metadata_dict} for downloaded media.
             metadata_dict contains: width, height, media_duration, is_muted (as applicable).
+
+        Raises:
+            StorageFullError: the drive is full. Raised after every item has
+                finished and ``sync_state`` was saved; the items that failed for
+                this are not counted as unavailable.
         """
         if not queue:
             return {}
@@ -2573,12 +2616,16 @@ class SyncManager:
             if item_callback:
                 await _call_safely(item_callback, "item", bool(res))
 
-        await asyncio.gather(*[worker(item) for item in queue])
+        # Let every worker finish before raising, so the tries counted so far are saved.
+        results = await asyncio.gather(*[worker(item) for item in queue], return_exceptions=True)
         for reason, count in refused.items():
             if count:
                 logger.warning("Media items refused", reason=reason, count=count)
         if state_changed:
             self.save_sync_state()  # logs its own failure; the tries are then counted again
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            raise next((e for e in errors if isinstance(e, StorageFullError)), errors[0])
         return metadata_by_dir
 
     def settle_media_run(self, run: MediaRun) -> dict[str, int]:
@@ -2608,6 +2655,9 @@ class SyncManager:
             (also those on disk by now), the files the run downloaded, and the
             tries counted now (a try within ``MEDIA_GIVE_UP_INTERVAL`` of the last
             counted one is not).
+
+        Raises:
+            StorageFullError: the drive is full when ``sync_state`` is saved.
         """
         held, fetched = len(run.held), run.fetched
         counted = 0
@@ -2632,7 +2682,8 @@ class SyncManager:
             metadata: Dict mapping message_id to metadata dict
                       (may contain: width, height, media_duration, is_muted).
 
-        Runs under the file lock (see :meth:`_locked_update`).
+        Runs under the file lock (see :meth:`_locked_update`). A failed write is
+        logged, not raised, except on a full drive (``StorageFullError``).
         """
         if not metadata or not messages_file.exists():
             return
@@ -2654,6 +2705,8 @@ class SyncManager:
             wrote, _ = await asyncio.to_thread(self._locked_update, messages_file, mutate)
             if not wrote:
                 logger.error("Failed to write message metadata", file=_short_path(messages_file))
+        except StorageFullError:
+            raise
         except Exception as e:
             logger.error(
                 "Failed to update message metadata", file=_short_path(messages_file), error_type=type(e).__name__
@@ -2673,7 +2726,8 @@ class SyncManager:
         downloads via ``process_media_queue`` (hardened ``download_file``), then
         re-checks disk truth and writes back dimension metadata.
 
-        Returns ``{"repaired", "failed", "still_missing"}``.
+        Returns ``{"repaired", "failed", "still_missing"}``. Raises
+        ``StorageFullError`` when the drive is full.
         """
         report = {"repaired": 0, "failed": 0, "still_missing": 0}
         if not missing:

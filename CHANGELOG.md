@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `pysaka.StorageFullError` (a subclass of `SakaError`), raised when the drive
+  that holds the output is full or the user's quota is used up. The original
+  `OSError` is `__cause__`.
+
+### Changed
+- **Breaking:** a full drive now raises `StorageFullError`. Before,
+  `Client.download_file` retried and returned `False`, and archive or state
+  writes returned `False` (so `SyncManager.sync_member` returned 0 and
+  `save_sync_state` returned `False`). `download_message_media`, `sync_member`,
+  `sync_letters`, `backfill_past_messages`, `process_media_queue` and the other
+  `SyncManager` calls that write let it through; catch it, free space and sync
+  again. Every other failure behaves as before.
+- `SyncManager.process_media_queue` now lets every item finish and saves the
+  state before it raises an error of one item.
+
 ## [0.5.2] - 2027-01-01
 
 ### Removed
