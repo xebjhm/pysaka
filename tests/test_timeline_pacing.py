@@ -4,11 +4,12 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 from structlog.testing import capture_logs
 
 import pysaka.client as client_module
-from pysaka import Client, Group
+from pysaka import ApiError, Client, Group, SessionExpiredError
 
 
 class FakeClock:
@@ -621,3 +622,84 @@ async def test_drained_waiter_leaves_pacing_state_untouched(paced_client, clock)
     assert clock.sleeps == []
     assert paced_client._timeline_last_start == last_start
     assert paced_client._timeline_paced_requests == counted
+
+
+# --- Retry of one failed timeline page ---------------------------------------------------
+
+
+def _timeline_page(top: int, size: int, more: bool) -> tuple[int, dict]:
+    """A 200 answer with ``size`` rows, ids descending from ``top``; ``more`` adds a continuation."""
+    rows = [{"id": top - i, "published_at": "2026-01-01T00:00:00Z", "text": "日本語 🎉"} for i in range(size)]
+    body: dict = {"messages": rows}
+    if more:
+        body["continuation"] = f"before-{top - size + 1}"
+    return 200, body
+
+
+def _page_session(*answers) -> MagicMock:
+    """Session answering in order (the last one repeats): a ``(status, body)`` pair, or an exception to raise."""
+    session = MagicMock()
+    seq = list(answers)
+
+    def get(url, **kwargs):
+        answer = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        resp = AsyncMock()
+        resp.status, body = answer
+        resp.json = AsyncMock(return_value=body)
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        return cm
+
+    session.get.side_effect = get
+    return session
+
+
+async def test_page_that_fails_once_is_asked_again_and_the_room_is_complete(client, clock):
+    # The last page is partial, so it is the start of the timeline and no asc probe is sent.
+    session = _page_session(
+        _timeline_page(600, 250, more=True),
+        aiohttp.ClientConnectionError(),
+        _timeline_page(350, 250, more=True),
+        _timeline_page(100, 100, more=False),
+    )
+
+    with capture_logs() as logs:
+        rows = await client.get_messages(session, 7, page_delay=0)
+
+    assert len(rows) == 600 and session.get.call_count == 4
+    assert clock.sleeps == [0, 2.0, 0]  # page_delay, the retry wait, page_delay
+    retries = [e for e in logs if e["event"] == "timeline_page_retry"]
+    assert retries == [
+        {
+            "event": "timeline_page_retry",
+            "log_level": "warning",
+            "group_id": 7,
+            "attempt": 1,
+            "error_type": "ClientConnectionError",
+        }
+    ]
+
+
+async def test_page_that_keeps_failing_fails_closed_after_three_tries(client, clock):
+    session = _page_session(_timeline_page(600, 200, more=True), (503, None))
+
+    with pytest.raises(ApiError) as raised:
+        await client.get_messages(session, 7, page_delay=0)
+
+    assert raised.value.status_code == 503
+    assert session.get.call_count == 1 + 3  # page 1, then page 2 three times
+    assert clock.sleeps == [0, 2.0, 4.0]
+
+
+async def test_expired_session_is_not_retried(client, clock):
+    session = _page_session((401, None))
+    client.refresh_access_token = AsyncMock(side_effect=SessionExpiredError("expired"))
+
+    with pytest.raises(SessionExpiredError):
+        await client.get_messages(session, 7, page_delay=0)
+
+    assert session.get.call_count == 1
+    assert clock.sleeps == []

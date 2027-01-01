@@ -1,6 +1,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from conftest import stream_response
 
 from pysaka import ApiError, Client, Group, RefreshFailedError
 
@@ -538,6 +539,43 @@ async def test_get_messages_missing_continuation_after_cursor_is_clean_end(clien
 
 
 @pytest.mark.asyncio
+async def test_get_messages_reads_rows_that_share_the_cursor_timestamp_across_pages(client, mock_session):
+    """The cursor is inclusive: when the last row of a page has exactly its timestamp,
+    another row with that timestamp may open the next page. Stopping there would let
+    the caller move its cursor past that row without ever having read it."""
+    first = _page(300, 200, 10)  # ids 300..101
+    cursor = first[-1]["published_at"]
+    client.fetch_json = AsyncMock(
+        side_effect=[
+            {"messages": first, "continuation": "tok1"},
+            {
+                "messages": [
+                    {"id": 100, "published_at": cursor},
+                    {"id": 99, "published_at": "2026-01-09T00:00:00Z"},
+                ],
+                "continuation": "tok2",
+            },
+        ]
+    )
+
+    msgs = await client.get_messages(mock_session, group_id=1, since_ts=cursor, page_delay=0)
+    assert [m["id"] for m in msgs] == list(range(100, 301))
+    assert client.fetch_json.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_get_messages_page_ending_at_the_cursor_without_continuation_is_clean_end(client, mock_session):
+    """A full page whose oldest row has exactly the cursor's timestamp and that carries
+    no continuation ends the fetch: no error and no ``order=asc`` probe."""
+    rows = _page(300, 200, 10)
+    client.fetch_json = AsyncMock(side_effect=[{"messages": rows, "continuation": None}])
+
+    msgs = await client.get_messages(mock_session, group_id=1, since_ts=rows[-1]["published_at"])
+    assert len(msgs) == 200
+    assert client.fetch_json.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_get_messages_does_not_clear_unread_by_default(client, mock_session):
     """Syncing must NOT clear the user's unread badge on the official mobile app.
 
@@ -662,10 +700,7 @@ async def test_download_file_zero_byte_stub_is_redownloaded(tmp_path, client, mo
     dest = tmp_path / "picture" / "1.jpg"
     dest.parent.mkdir(parents=True)
     dest.write_bytes(b"")
-    resp = mock_session.get.return_value.__aenter__.return_value
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"REALBYTES")
-    resp.headers = {}
+    mock_session.get.return_value.__aenter__.return_value = stream_response(b"REALBYTES")
     ok = await client.download_file(mock_session, "https://cdn.example.com/1.jpg", dest)
     assert ok is True
     assert dest.read_bytes() == b"REALBYTES"
@@ -674,9 +709,7 @@ async def test_download_file_zero_byte_stub_is_redownloaded(tmp_path, client, mo
 @pytest.mark.asyncio
 async def test_download_file_content_length_mismatch_leaves_no_stub(tmp_path, client, mock_session):
     dest = tmp_path / "picture" / "2.jpg"
-    resp = mock_session.get.return_value.__aenter__.return_value
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"AB")
+    resp = mock_session.get.return_value.__aenter__.return_value = stream_response(b"AB")
     resp.headers = {"Content-Length": "999"}
     ok = await client.download_file(mock_session, "https://cdn.example.com/2.jpg", dest, retries=1)
     assert ok is False
@@ -690,9 +723,7 @@ async def test_download_file_skips_length_check_when_encoded(tmp_path, client, m
     # compressed wire size. When Content-Encoding is present, the declared
     # length must not be compared against the decompressed body size.
     dest = tmp_path / "picture" / "4.jpg"
-    resp = mock_session.get.return_value.__aenter__.return_value
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"DECOMPRESSED_BYTES")
+    resp = mock_session.get.return_value.__aenter__.return_value = stream_response(b"DECOMPRESSED_BYTES")
     resp.headers = {"Content-Encoding": "gzip", "Content-Length": "999"}
     ok = await client.download_file(mock_session, "https://cdn.example.com/4.jpg", dest)
     assert ok is True
@@ -704,10 +735,7 @@ async def test_download_file_retries_then_succeeds(tmp_path, client, mock_sessio
     dest = tmp_path / "picture" / "3.jpg"
     resp_500 = AsyncMock()
     resp_500.status = 500
-    resp_ok = AsyncMock()
-    resp_ok.status = 200
-    resp_ok.read = AsyncMock(return_value=b"OK")
-    resp_ok.headers = {}
+    resp_ok = stream_response(b"OK")
     mock_session.get.return_value.__aenter__.side_effect = [resp_500, resp_ok]
     ok = await client.download_file(mock_session, "https://cdn.example.com/3.jpg", dest, retries=3)
     assert ok is True

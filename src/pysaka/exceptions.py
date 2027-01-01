@@ -1,4 +1,15 @@
+import contextlib
+import errno
+from collections.abc import Iterator
 from typing import Optional
+
+import structlog
+
+logger = structlog.get_logger()
+
+# EDQUOT (a user's quota is used up) does not exist on every platform.
+_DISK_FULL_ERRNOS = tuple(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if n is not None)
+_WINDOWS_ERROR_DISK_FULL = 112
 
 
 class SakaError(Exception):
@@ -78,3 +89,43 @@ class RefreshFailedError(AuthError):
     """
 
     pass
+
+
+class StorageFullError(SakaError):
+    """The drive that holds the output has no space left (or the quota is used up).
+
+    Raised by a media download and by a write of an archive or state file, instead
+    of the ordinary failure result: nothing else can be written until space is
+    freed. The file being written keeps its previous content, and the original
+    ``OSError`` is ``__cause__``.
+    """
+
+    def __init__(self, message: str = "No space left on the output drive"):
+        super().__init__(message)
+
+
+def is_disk_full(exc: BaseException) -> bool:
+    """True for an ``OSError`` that says the drive or the user's quota is full."""
+    if not isinstance(exc, OSError):
+        return False
+    return exc.errno in _DISK_FULL_ERRNOS or getattr(exc, "winerror", None) == _WINDOWS_ERROR_DISK_FULL
+
+
+def raise_if_disk_full(exc: BaseException, where: str) -> None:
+    """Raise ``StorageFullError`` from ``exc`` (logged as ``storage_full``) when :func:`is_disk_full`.
+
+    ``where`` is ``"download"``, ``"messages"`` or ``"state"``.
+    """
+    if is_disk_full(exc):
+        logger.error("storage_full", where=where)
+        raise StorageFullError() from exc
+
+
+@contextlib.contextmanager
+def disk_full_raises(where: str) -> Iterator[None]:
+    """:func:`raise_if_disk_full` for an ``OSError`` of the block; others pass unchanged."""
+    try:
+        yield
+    except OSError as e:
+        raise_if_disk_full(e, where)
+        raise

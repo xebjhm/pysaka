@@ -5,7 +5,7 @@
 ### `BrowserAuth`
 Handles interactive login via Playwright.
 
-#### `login(group: Union[Group, str], headless: bool = False, user_data_dir: str = None, channel: str = None) -> Optional[LoginCredentials]`
+#### `login(group: Union[Group, str], headless: bool = False, user_data_dir: str = None, channel: str = None, *, on_failure: Callable[[str], None] = None) -> Optional[LoginCredentials]`
 - **group**: The target group (e.g., `Group.NOGIZAKA46` or `"nogizaka46"`).
 - **headless**: Run browser in background (default `False`). Interactive login
   needs a visible window — a fresh cookie-less headless context has no way to
@@ -15,6 +15,19 @@ Handles interactive login via Playwright.
   reusable session for `refresh_token_headless`; a fresh non-persistent context
   is launched when omitted.
 - **channel**: System browser channel (e.g., `'msedge'`, `'chrome'`).
+- **on_failure**: Keyword-only. Called once, before `None` is returned, with the
+  first of these that applies:
+  - `"offline"`: loading the sign-in page failed while it was still open, and no
+    token arrived;
+  - `"closed"`: the page or browser was closed, also while the sign-in page was
+    still loading;
+  - `"timeout"`: the wait for the sign-in ran out (300 s, or 45 s when `headless`);
+  - `"error"`: anything else.
+
+  It is not called on success, or when `login` raises (for example because the
+  browser could not be launched). A failed page load does not end the wait, so
+  `"offline"` arrives only after the window is closed or the wait runs out. An
+  exception raised by the callback is logged and ignored.
 - **Returns**: A `LoginCredentials` dict with `access_token`, `refresh_token`
   (`None` for web-only logins that never returned one), `cookies`, `app_id`,
   `user_agent`; or `None` if login failed.
@@ -152,6 +165,8 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   and counted in one `Timeline ids refused` warning (`group_id`, `count`) logged on every exit, including when a later page fails;
   every returned row's `id` is an `int`. The page's oldest timestamp (the
   `progress_callback` date and the cursor stop) is read from its last kept row.
+  Messages published at the cursor's own timestamp are included: paging goes on past a page whose
+  oldest message has exactly that timestamp, if the page carries a continuation.
   A partial last
   page (no continuation, or one echoing its continuation) is the start of the
   timeline, on a full fetch (neither `since_ts` nor `since_id`) as before the
@@ -159,8 +174,15 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   the timeline when the room's first message (an `order=asc` probe) has the
   smallest id among the collected messages; merely being collected is not
   enough.
-- **Raises**: `ApiError` if a page request fails (with or without a cursor; see "Errors of the
-  GET methods"), or if pagination stops in a way that could hide unfetched
+- **Retries**: A page request that fails with a network error, a timeout or a 5xx is sent again,
+  up to `pysaka.config.TIMELINE_PAGE_RETRIES` (`3`) tries in total, after
+  `pysaka.config.TIMELINE_PAGE_RETRY_DELAY` (`2.0`) seconds times the number of the failed try
+  (2 s, then 4 s). Each retry logs one `timeline_page_retry` warning (`group_id`, `attempt`,
+  `error_type`). This includes such a failure of the token refresh a 401 triggered. Nothing else
+  is retried: not HTTP 429, not a refused request, a 404 or an unreadable answer, not
+  `SessionExpiredError` or `RefreshFailedError`, and not the `order=asc` probe.
+- **Raises**: `ApiError` if a page request fails (for the failures above, on its last try; with or
+  without a cursor; see "Errors of the GET methods"), or if pagination stops in a way that could hide unfetched
   messages: a page answered with 404 or an empty page carrying a continuation after
   earlier pages were collected; on a full fetch, a first page answered with 404 or an empty
   first page carrying a continuation (with a cursor, both return `[]`); or, on a
@@ -180,7 +202,18 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 - **filepath**: Local destination path.
 - **timestamp**: (Optional) Reserved, not used.
 - **retries**: Most attempts for one file before giving up.
-- **Returns**: `True` if success/exists.
+- **Returns**: `True` if success/exists. `False`, without a request, also when the folder of `filepath`
+  cannot be created, e.g. a file is in its place (`Download folder not created`).
+- **Writing**: the body is streamed to `<filepath>.part`, fsynced and then renamed to `filepath`. While another
+  download of the same process is writing that temp file, `<filepath>.<8 hex digits>.part` is used instead. A failed
+  or cancelled download removes its own temp file. A `.part` left by a killed process is never treated as
+  downloaded: `<filepath>.part` is overwritten by the next download, one with hex digits stays on disk. On a file
+  system without `fsync` support (`EINVAL`, `ENOTSUP`) the sync is skipped and `fsync_unsupported` is logged.
+- **One process per output folder**: the temp-file bookkeeping is per process, so two processes that download
+  into the same folder can damage a file.
+- **Timeouts**: each request fails after 30 s without a connection or 60 s without a byte
+  (`MEDIA_CONNECT_TIMEOUT`, `MEDIA_READ_TIMEOUT` in `pysaka.config`), and is then retried. There is no total
+  limit, and the session's own timeout does not apply.
 - **Reason**: `take_unavailable_reason(filepath, *, include_conditional: bool = False) -> Optional[str]`
   tells, once, why the last download to `filepath` can never succeed: `http_404`, `http_410` or the
   `reason` of a refusal (below). `None` after a success and after a failure that may pass (403, 5xx, a
@@ -197,10 +230,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
   `https://`; every request, the first included, is sent with `allow_redirects=False`. A refused
   redirect (`redirect_<reason>`, `redirect_without_location`, `redirect_limit`)
   returns `False` at once, without retries, and leaves no `.part` file.
+- **Raises**: `StorageFullError` when the drive is full: no further attempt, no `.part` file left.
 
 #### `download_message_media(session, message: dict, output_dir: Path) -> Optional[Path]`
 Download the picture, video or voice file of one message object to
 `<output_dir>/<picture|video|voice>/<message id>.<ext>`. For a whole backup use `SyncManager`.
+- **Raises**: `StorageFullError` when the drive is full.
 - **Returns**: The file's path, or `None` when the message has no media, its `id` is not an integer or the
   download failed.
 
@@ -382,6 +417,10 @@ Sync one member's messages, queue their media, and archive the member's profile 
   separately after syncing all members.
 - **prefetched_messages**: (Optional) A pre-fetched group timeline. When given,
   the per-member API call is skipped and messages are filtered from this list.
+  The list must hold every room message at or after `get_last_ts(group_id, member_id)` for **every** member
+  synced from it, including authors who are not in the caller's member list (graduated members, the
+  official account): a window that starts later moves that member's cursor past older rows whose media
+  is still missing.
 - **on_new_messages**: (Optional) `callback(member_info, new_messages)`, sync or
   async, called once after a successful write when messages that were not on
   disk before were added. `member_info` has `group_id`, `group_name`,
@@ -434,10 +473,14 @@ Sync one member's messages, queue their media, and archive the member's profile 
   new one in the affected `messages.json` (the member's, or every member folder's for a room
   rename), keeping the value's own `\` or `/` separators (`media_file` is relative to
   `output_dir` with the separator of the OS that wrote it). Other values and fields are untouched.
-  A failure to rewrite is logged (file and error type) and does not fail the sync. If the rename
+  A failure to rewrite is logged (file and error type) and does not fail the sync, except on a full
+  drive (`StorageFullError`). If the rename
   itself fails (`OSError`, e.g. a file locked on Windows), a warning with group id, member id and
   error type is logged and `sync_member` returns 0: nothing is written, the cursor is untouched and
   profile images are skipped, so the next sync retries the rename.
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` on auth failures, and `StorageFullError`
+  when an archive or state file cannot be written because the drive is full (the profile-image step
+  only logs it).
 
 #### `update_message_fields(messages_file: Path, message_id: int, fields: dict) -> bool` (async, static) / `update_message_fields_sync(messages_file, message_id, fields) -> bool` (blocking, static)
 Set fields on one message under the file's lock. Use this for every local edit of `messages.json`
@@ -448,7 +491,8 @@ except `width`, `height`, `media_duration`, `is_muted` and `media_file` (`_LOCAL
 which are carried over when the fresh record lacks them. The blocking form is for callers
 already in a worker thread; the async form runs it in a thread. `message_id` is compared as-is with
 the stored ids, so pass an `int`. Returns False if the file is missing, the id is absent or the write
-failed. Raises `ValueError` if the file is unreadable JSON and `OSError` on read errors.
+failed. Raises `ValueError` if the file is unreadable JSON, `OSError` on read errors and
+`StorageFullError` when the drive is full.
 
 #### `archive_profile_images(session, group: dict, member: dict, member_dir: Path) -> dict`
 Download the current list icon (`group.thumbnail`), chat icon (`member.thumbnail`) and call-screen
@@ -459,6 +503,7 @@ image (`member.phone_image`) into `member_dir/profile_images/<kind>/<basename>` 
 stored without their query string and fragment, so CDN signatures never reach the disk. Kinds are
 `thumbnail`, `phone_image` and `group_thumbnail`. Called automatically by `sync_member`, where a
 failure is logged and never affects the result or the cursor. Returns `{"downloaded", "skipped", "failed"}`.
+- **Raises**: `StorageFullError` when the drive is full (a download or the `index.json` write).
 - An unreadable `index.json` is renamed to `index.json.corrupt-<UTC timestamp>` (kept for
   inspection; a warning with the file name is logged) and a fresh index is built: the old history
   entries and `first_seen` values are not carried over (the image files stay on disk).
@@ -495,7 +540,7 @@ next call merges the pre-subscription messages again. Never moves the cursor and
 - **media_queue**: (Optional) A caller-owned list. The media items are then appended to it, in the
   `sync_member` format, instead of being downloaded here, and `past_backfilled_at` waits for
   `finalize_deferred_media` when something was queued. Call it at most once per member before that.
-- **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. `OSError` (and other
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` / `StorageFullError` propagate. `OSError` (and other
   unexpected errors) after the fetch can propagate too, so wrap the call. These do not raise and
   leave the flag unset: a failed fetch (a warning is logged, returns 0) and, when the member has
   past messages to merge, a `messages.json` that is unreadable JSON or not a JSON object (left
@@ -536,9 +581,9 @@ before that.
 (`letters/<id>.<ext>`) or `None` for a letter without an image; `width`/`height` are the card
 thumbnail's size. Returns the number of letters that were not in `letters.json` before (all of them after a corrupt or
 missing file).
-- **Raises**: `SessionExpiredError` / `RefreshFailedError` propagate. A failed fetch does not raise:
+- **Raises**: `SessionExpiredError` / `RefreshFailedError` / `StorageFullError` propagate. A failed fetch does not raise:
   it logs and returns 0 (a corrupt `letters.json` is already set aside by then, so the next call
-  rebuilds it). A failed folder rename does not raise either: a warning with group id, member id
+  rebuilds it). A failed folder rename does not raise either (except on a full drive): a warning with group id, member id
   and error type is logged and 0 returned, nothing is written and the letters cursor is untouched.
   `OSError` from file I/O after the fetch can propagate (like `backfill_past_messages`), so callers
   should wrap the call.
@@ -550,6 +595,7 @@ only where every queued file is on disk; the rest is tried again by the next syn
 kept in memory only, so a run that never calls it leaves them for the next sync.
 - **Returns**: `{"backfill_marked", "letters_marked", "still_pending", "saved"}`: three counts, and whether
   `sync_state.json` was saved (`True` also when nothing had to be saved).
+- **Raises**: `StorageFullError` when the drive is full at that save.
 
 #### `archive_account_profile(session) -> dict`
 Archive the account's own nickname and avatar for this service. Writes
@@ -585,8 +631,8 @@ Download every media item in `queue` and extract media metadata.
   exist on the server (404, 410) or whose URL is refused is counted in `sync_state.json`; see
   `given_up_media`.
 - **item_callback**: Optional `(ok: bool)` callback (sync or async), called once
-  per item including refused and failed ones; one that raises is logged and
-  never stops the queue.
+  per item including refused and failed ones, but not for an item that ended in
+  `StorageFullError`; one that raises is logged and never stops the queue.
 - **concurrency**: Deprecated and ignored — concurrency is governed by the
   caller's session/pool wrapper.
 - **run**: Optional `pysaka.MediaRun` of the sync this call belongs to; pass the
@@ -598,6 +644,8 @@ Download every media item in `queue` and extract media metadata.
   `{message_id: metadata}`, where `metadata` may contain `width`, `height`,
   `media_duration`, and `is_muted`. Feed the per-member slice to
   `update_message_metadata` to persist it.
+- **Raises**: `StorageFullError` when the drive is full. It is raised after every item has finished and
+  `sync_state.json` was saved; items that failed for this are not counted as unavailable.
 
 #### `MediaRun()` and `settle_media_run(run: MediaRun) -> dict`
 A file that keeps answering 403 is counted towards "given up" only in a sync that
@@ -632,12 +680,51 @@ manager.settle_media_run(run)                       # once, after the last call
 - It changes and saves the sync state: call it from the event loop, not from a worker
   thread.
 
+#### `MediaCursorTracker(manager: SyncManager, queue: list)` and `settle(processed: list) -> dict`
+`sync_member` holds a member's cursor at the oldest message whose media it queued, so that an
+interrupted download is asked for again. The cursor is inclusive: the next sync reads the message at
+the cursor again, and everything after it. A tracker moves the cursor forward as the files arrive;
+without one it stays held until the next sync, which then reads that whole stretch again.
+
+```python
+from pysaka import MediaCursorTracker
+
+tracker = MediaCursorTracker(manager, queue)        # after the last sync_member, whole queue
+for chunk in chunks:                                # parts of the same queue
+    metadata = await manager.process_media_queue(session, chunk, run=run)
+    for member_dir, by_id in metadata.items():
+        await manager.update_message_metadata(member_dir / "messages.json", by_id)
+    tracker.settle(chunk)
+manager.settle_media_run(run)
+tracker.settle(queue)                               # files that the line above gave up
+```
+
+- A processed item stops holding when its file is on disk or was given up (see `given_up_media`). An item
+  that failed otherwise, or that was not processed yet, keeps holding.
+- For each member in `processed`, the cursor is raised to the oldest timestamp still holding, at most to
+  the value it would have had without queued media (never past a message that failed to normalize), and
+  is never lowered. That value is `media_hold_release_ts` in the member's `sync_state.json` entry; it
+  exists only while media holds the cursor back. Versions before 0.5.3 ignore it.
+- Left alone: items without `state_key`, members without `media_hold_release_ts`, and members that
+  another sync has read since the tracker was created and whose `media_hold_release_ts` it changed
+  (debug `media_cursor_skipped`).
+- Create one tracker per manager and sync, from the **whole** queue: a file the tracker does not know
+  cannot hold a cursor.
+- Write the metadata of a chunk before settling it, as above: the next sync may not read those messages
+  again.
+- **Returns**: `{"advanced": n, "released": n, "held": n}`, counting members: cursors raised, holds
+  removed, and members of `processed` still held. Logs `media_cursor_settled` with these counts and
+  saves `sync_state.json` once when a cursor or a hold changed.
+- **Raises**: `StorageFullError` when the drive is full as the state is saved.
+- It changes and saves the sync state: call it from the event loop, not from a worker thread.
+
 #### `given_up_media() -> list[dict]`
 Media files `sync_member` no longer asks for, and that are still missing. A missing file normally holds
 the member's cursor back, so that it is asked for again at every sync. After
 `pysaka.config.MEDIA_GIVE_UP_TRIES` (5) failed tries, each at least `MEDIA_GIVE_UP_INTERVAL` (20 hours)
 after the last counted one and answered with 404, 410 or a refused URL, the file is given up (warning
-`Media given up`), and the cursor moves on at the next sync. A try answered with 403 counts only
+`Media given up`), and the cursor moves on at the next sync (or at the next
+`MediaCursorTracker.settle` of its item). A try answered with 403 counts only
 through a settled `MediaRun` whose sync downloaded at least one file (see `settle_media_run`). Other
 failures never count.
 - The message stays archived with its `media_file`; `scan_member_media` still lists the file as missing
@@ -650,12 +737,85 @@ failures never count.
   `reason` (see `download_file`), `tries`, `given_up_at` (ISO, UTC). A file that is on disk by now is
   left out. Looks at the disk: call it off the event loop.
 
+#### `save_owed_media(queue: list) -> bool`, `load_owed_media() -> dict`, `clear_owed_media() -> None`
+Media URLs are signed and are not stored in `messages.json`, so a run that stops while it downloads
+loses them. Save the queue before downloading, and the next run can finish those files first.
+
+```python
+# Next run, before reading the timelines: finish what the last one left.
+owed = manager.load_owed_media()
+tracker = None                                      # build it now, before any sync_member
+if owed["complete"]:
+    tracker = MediaCursorTracker(manager, owed["items"] + owed["expired_items"])
+owed_run = MediaRun()                               # a run of its own, never settled
+metadata = await manager.process_media_queue(session, owed["items"], run=owed_run)
+for member_dir, by_id in metadata.items():          # write the metadata before settling
+    await manager.update_message_metadata(member_dir / "messages.json", by_id)
+if tracker:
+    tracker.settle(owed["items"])
+manager.clear_owed_media()                          # always, before the first sync_member
+
+# Then sync as usual, with the new queue saved until it is downloaded.
+...                                                 # sync_member calls fill `queue`
+manager.save_owed_media(queue)                      # replaces the list
+...                                                 # download, write metadata, settle
+manager.clear_owed_media()
+```
+
+**Rule:** once the owed items are settled, call `clear_owed_media()` before the first `sync_member`.
+
+- `save_owed_media` writes `<output_dir>/media_owed.json` (`SyncManager.OWED_MEDIA_FILE`), with `path` and
+  `member_dir` relative to `output_dir`, and `"complete"`. **Each save replaces the list**: owed items you
+  still want (also `expired_items`) and that the new queue does not hold must be saved together with it,
+  in one call. Values of extra keys you add to an item must be JSON. An item without a usable
+  `path`, or with a `path` or `member_dir` that is not below `output_dir`, is left out, the file then says
+  `"complete": false`, and `owed_media_not_saved` counts it per `reason` (`no_path`, `bad_path`,
+  `outside_output_dir`).
+- The file says `"complete": true` only when a tracker built from it would know every file that holds a
+  cursor back. `save_owed_media` writes `false` (and logs `owed_media_saved_incomplete`) when it left an
+  item out; when a held member of the queue has files this manager queued (or loaded in a complete list)
+  that are neither in the queue nor on disk; when it did not queue or load that member's hold at all (e.g.
+  a queue kept from another manager); and, after `load_owed_media` returned `complete` False, until
+  `clear_owed_media`. It also records each member's hold (`holds`).
+- `save_owed_media` logs `media_url_lifetime` (`min_seconds`, `max_seconds`, `unknown`). Returns
+  `False` when the write failed; raises `StorageFullError` when the drive is full. **The file holds signed
+  media URLs**: do not copy it out of the archive, and remove it with `clear_owed_media`.
+- `load_owed_media` returns `{"items", "expired_items", "total", "saved", "expired", "refused",
+  "complete"}`. Both lists hold queue items with the saved keys (`path` and `member_dir` as `Path`).
+  - `items` can be downloaded. `expired_items` are still owed, but their URL is past its `Expires`.
+  - `saved` counts the entries whose file is on disk by now; they are in neither list.
+  - `refused` counts malformed entries, paths that are absolute, hold `..` or resolve to somewhere not
+    below `output_dir/messages`, a `path` that is not below its `member_dir`, and folders that cannot
+    exist. Entries saved twice come back twice.
+  - **Build a `MediaCursorTracker` only when `complete` is True, and from `items + expired_items`**: a file
+    the tracker does not know cannot hold a cursor, which would then move past media still missing. When
+    `complete` is False (an entry was refused, the file does not say it is complete, or a member that is
+    held now has another hold than at the save, e.g. a sync ran and was stopped before it saved its own
+    list; a hold released since, because the files arrived, does not count), download
+    `items` without a tracker: the cursor stays held, and the next history read queues everything again.
+  - Without a list (no file, or it cannot be read or has another version: `owed_media_unreadable` with a
+    `reason`) both lists are empty and `complete` is True. The file is not changed.
+- Give the owed items a `MediaRun` of their own and do **not** settle it: a dead link without an `Expires`
+  value answers 403, and a link that is merely old must not be counted towards "given up".
+- `clear_owed_media` removes the file, and the temp files a killed process left; a missing file is fine,
+  and a failure is only logged.
+- All three block: they read or write the disk. `load_owed_media` and `save_owed_media` do file system
+  work per entry, so call them through `asyncio.to_thread`, and only while no sync of this manager is
+  running: load before the first `sync_member` starts, save after the last one has returned and before the
+  downloads start.
+
+#### `url_lifetime_seconds(url: str, now: float = None) -> Optional[int]`
+`from pysaka import url_lifetime_seconds`. Seconds until the `Expires` query value (epoch seconds) of a
+signed URL, negative when it is past; `None` when the URL has no such value or it is not a number.
+`now` defaults to the current time.
+
 #### `update_message_metadata(messages_file: Path, metadata: dict[int, dict])`
 Write extracted media metadata back into a member's `messages.json` (atomic write, under the same
 per-file lock as `update_message_fields` and `sync_member`).
 - **messages_file**: Path to the member's `messages.json` (not the member dir).
 - **metadata**: `{message_id: {width?, height?, media_duration?, is_muted?}}`,
   typically one member's slice of the `process_media_queue` result.
+- **Raises**: `StorageFullError` when the drive is full; other write failures are only logged.
 
 #### `scan_member_media(member_dir: Path) -> dict`
 Offline scan of a member's `messages.json` for missing media (no network).
@@ -677,11 +837,14 @@ then re-check disk truth and persist any new dimension metadata.
 - **timeline_messages**: A freshly fetched member/group timeline supplying new
   signed URLs keyed by `message_id`.
 - **Returns**: `{"repaired": int, "failed": int, "still_missing": int}`.
+- **Raises**: `StorageFullError` when the drive is full.
 
 #### `save_sync_state() -> bool`
 Write `sync_state.json` atomically. Returns `True` on success, `False` when the write failed or was
 refused because `sync_state_problem` is `"unreadable"` (the
 failure is logged; the in-memory state is unchanged).
+Raises `StorageFullError` when the drive is full; the file keeps its previous content. Every method
+that saves the state (`settle_media_run` and `mark_history_scanned` included) raises it too.
 
 #### `sync_state_problem: Optional[Literal["unreadable", "corrupt"]]`
 What happened to an existing `sync_state.json` at the last load (on construction, or
@@ -1125,6 +1288,23 @@ try:
 except RefreshFailedError:
     # Unexpected failure - consider reporting
     print("Refresh failed unexpectedly. Please log in again.")
+```
+
+### `StorageFullError`
+Subclass of `SakaError`. The drive that holds the output has no space left, or the user's quota is used up
+(`ENOSPC`, `EDQUOT`, Windows error 112). Raised instead of the ordinary failure result by
+`Client.download_file` (without further attempts) and by the `SyncManager` calls that download media or write
+archive or state files. The file being written keeps its previous content and no partial file is left; the
+original `OSError` is `__cause__`. Free space, then sync again. `archive_account_profile` and the profile-image
+step of `sync_member` are best-effort and only log it.
+
+```python
+from pysaka import StorageFullError
+
+try:
+    await manager.process_media_queue(session, queue)
+except StorageFullError:
+    print("The drive is full.")
 ```
 
 ### `NoSecureKeyringError`

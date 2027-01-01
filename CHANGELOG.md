@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `SyncManager.save_owed_media(queue)`, `load_owed_media()` and
+  `clear_owed_media()`: keep the media queue on disk (`media_owed.json` in the
+  output directory), so that a run that stopped while downloading can finish
+  those files first next time. `load_owed_media` returns the downloadable
+  `items`, the `expired_items` (still owed) and `complete`; build a
+  `MediaCursorTracker` from both lists, and only when `complete` is true (it is
+  false when the list may no longer hold every file that holds a cursor back).
+  Call `clear_owed_media` before the next `sync_member`. Files already on disk
+  and bad entries are left out and counted. The file holds signed media URLs.
+  See `docs/API.md`.
+- `pysaka.url_lifetime_seconds(url)`: the seconds until a signed URL's
+  `Expires`, or `None` when it has none.
+- `pysaka.StorageFullError` (a subclass of `SakaError`), raised when the drive
+  that holds the output is full or the user's quota is used up. The original
+  `OSError` is `__cause__`.
+- `BrowserAuth.login(..., on_failure=callback)`: when a login does not finish,
+  `callback` gets `"offline"`, `"closed"`, `"timeout"` or `"error"` before
+  `None` is returned. A window closed while the sign-in page is still loading
+  gives `"closed"`, not `"offline"`. Without it, `login` returns `None` as before.
+- `pysaka.MediaCursorTracker`: moves a member's cursor forward as the media that
+  held it arrives, so the next sync no longer reads that stretch of the history
+  again. Create one from the whole media queue after the `sync_member` calls and
+  call `settle(chunk)` after each `process_media_queue` call. The cursor stops at
+  the oldest message whose file is neither on disk nor given up, and never passes
+  a message that failed to normalize. Without a tracker the cursor behaves as
+  before. A held member's entry in `sync_state.json` has the new optional key
+  `media_hold_release_ts` (also the keyword `release_ts=` of
+  `SyncManager.update_sync_state`); older versions ignore it.
+
+### Changed
+- `Client.download_file` now returns `False` when the folder of the file cannot
+  be created (e.g. a file is in its place). Before, the `OSError` was raised and
+  ended the whole `process_media_queue` call. A full drive still raises.
+- **Breaking:** a full drive now raises `StorageFullError`. Before,
+  `Client.download_file` retried and returned `False`, and archive or state
+  writes returned `False` (so `SyncManager.sync_member` returned 0 and
+  `save_sync_state` returned `False`). `download_message_media`, `sync_member`,
+  `sync_letters`, `backfill_past_messages`, `process_media_queue` and the other
+  `SyncManager` calls that write let it through; catch it, free space and sync
+  again. Every other failure behaves as before.
+- `SyncManager.process_media_queue` now lets every item finish and saves the
+  state before it raises an error of one item.
+- `Client.get_messages` now sends a timeline page again when it fails with a
+  network error, a timeout or a 5xx: up to 3 tries, 2 s and then 4 s apart.
+  Before, the first such failure raised `ApiError`; now it is raised after the
+  last try. It still never returns a partial timeline.
+- `Client.download_file` now streams the body to the `*.part` file instead of
+  holding the whole file in memory. A request fails after 30 s without a
+  connection or 60 s without a byte (then retried as before) and has no total
+  time limit; before, the session's timeout applied, which by default cut off
+  any download after 5 minutes. The response must support
+  `content.iter_chunked`; code that fakes the session in tests and only provides
+  `read()` needs updating.
+- Downloaded media and archive and state files are now fsynced before they are
+  renamed into place, so a power cut cannot leave a short file behind a finished
+  name. A file system that does not support fsync is written to without it.
+- Downloads that run at the same time for one path now each write their own
+  temp file (`<name>.part`, then `<name>.<hex>.part`), so one can no longer
+  damage or remove the other's file.
+- `SyncManager.update_sync_state` called without `release_ts` removes an
+  existing hold (`media_hold_release_ts`) of that member.
+- The `item_callback` of `SyncManager.process_media_queue` is not called for an
+  item that ends in `StorageFullError`. Before, a full drive was an ordinary
+  failure and gave `False`.
+- `SyncManager.reconcile_member_media` raises `StorageFullError` on a full drive.
+  Before, it counted the file as `failed`.
+
+### Fixed
+- `Client.get_messages` no longer misses a message that has exactly the
+  timestamp of `since_ts` but is on the next page. Before, paging stopped at the
+  first page whose oldest message had that timestamp; now it reads on, which can
+  take one more request.
+
 ## [0.5.2] - 2027-01-01
 
 ### Removed

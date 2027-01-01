@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from conftest import stream_response
 
 from pysaka import ApiError, Client, Group, SessionExpiredError
 
@@ -405,10 +406,7 @@ class TestClientDownloadFile:
     @pytest.mark.asyncio
     async def test_download_file_creates_parent_dirs(self, client, mock_session, tmp_path):
         """Test that download creates parent directories."""
-        mock_resp = mock_session.get.return_value.__aenter__.return_value
-        mock_resp.status = 200
-        mock_resp.read = AsyncMock(return_value=b"file_content")
-        mock_resp.headers = {}
+        mock_session.get.return_value.__aenter__.return_value = stream_response(b"file_content")
 
         filepath = tmp_path / "nested" / "dirs" / "file.jpg"
 

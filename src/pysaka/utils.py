@@ -1,11 +1,36 @@
 import base64
+import errno
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+import structlog
+
+from .exceptions import is_disk_full
+
+logger = structlog.get_logger()
+
+# What ``os.fsync`` raises on a file system that cannot do it.
+_FSYNC_UNSUPPORTED_ERRNOS = (errno.EINVAL, errno.ENOTSUP)
+
 MEDIA_EXTENSIONS: dict[str, str] = {"image": "jpg", "picture": "jpg", "voice": "m4a", "movie": "mp4", "video": "mp4"}
+
+
+def fsync_if_supported(fd: int) -> None:
+    """``os.fsync(fd)``, skipped with a log line on a file system that does not support it.
+
+    ``EINVAL`` and ``ENOTSUP`` are logged as ``fsync_unsupported``; every other
+    ``OSError``, a full drive included, is raised.
+    """
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if is_disk_full(e) or e.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+            raise
+        logger.warning("fsync_unsupported", error_type=type(e).__name__, errno=e.errno)
 
 
 def sanitize_name(name: str) -> str:

@@ -32,10 +32,9 @@ def _rows(url=URL):
 
 
 def _answer(status, body=b""):
-    resp = MagicMock()
-    resp.status = status
-    resp.headers = {}
-    resp.read = AsyncMock(return_value=body)
+    from conftest import stream_response
+
+    resp = stream_response(body, status)
     cm = MagicMock()
     cm.__aenter__ = AsyncMock(return_value=resp)
     cm.__aexit__ = AsyncMock(return_value=False)
