@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   downloading can finish those files first next time. `load_owed_media` returns
   the downloadable `items`, the `expired_items` (still owed) and `complete`;
   build a `MediaCursorTracker` from both lists, and only when `complete` is
-  true. Files already on disk and bad entries are left out and counted. The file
+  true (it is false when the list may no longer hold every file that holds a
+  cursor back). Call `clear_owed_media` before the next `sync_member`. Files already on disk and bad entries are left out and counted. The file
   holds signed media URLs. See `docs/API.md`.
 - `pysaka.url_lifetime_seconds(url)`: the seconds until a signed URL's
   `Expires`, or `None` when it has none.

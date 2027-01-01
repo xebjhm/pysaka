@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from structlog.testing import capture_logs
-from test_media_cursor import GROUP, KEY, MEMBER, START, T1, T2, T3, _land, _photo, _sync
+from test_media_cursor import GROUP, KEY, MEMBER, START, T1, T2, T3, T4, _land, _photo, _sync
 from test_media_give_up import _session
 
 import pysaka
@@ -18,6 +18,7 @@ from pysaka.client import Client, Group
 from pysaka.exceptions import StorageFullError
 from pysaka.manager import MediaCursorTracker, MediaRun, SyncManager
 
+T5 = "2026-01-05T00:00:00Z"
 ROWS = [_photo(1, T1), _photo(2, T2), _photo(3, T3)]
 NOTHING_OWED = {
     "items": [],
@@ -203,6 +204,96 @@ def test_duplicate_entries_are_both_kept(manager):
     assert len(loaded["items"]) == 2 and loaded["complete"] is True
 
 
+async def _fetch_without_tracker(manager):
+    loaded = manager.load_owed_media()
+    assert loaded["complete"] is False  # so, as documented, no tracker is built
+    await manager.process_media_queue(_session(200, b"JPEG"), loaded["items"])
+    return loaded
+
+
+async def test_list_older_than_the_hold_is_not_complete(manager, queue):
+    manager.save_owed_media(queue)  # run 1 stops here
+    second = SyncManager(manager.client, manager.output_dir)
+    owed = second.load_owed_media()
+    assert owed["complete"] is True
+    await second.process_media_queue(_session(200, b"JPEG"), owed["items"][1:])  # the first one fails
+    await _sync(second, [*ROWS, _photo(4, T4), _photo(5, T5)])  # killed before it saves its queue
+    assert second.sync_state[KEY]["media_hold_release_ts"] == T5
+
+    third = SyncManager(manager.client, manager.output_dir)
+    await _fetch_without_tracker(third)
+
+    assert third.sync_state[KEY]["last_sync_ts"] == T1
+
+
+async def test_list_saved_before_a_sync_with_the_same_release_value_is_not_complete(manager, queue):
+    manager.save_owed_media(queue)
+    await _sync(manager, ROWS)
+
+    assert manager.sync_state[KEY]["media_hold_release_ts"] == T3
+    assert manager.load_owed_media()["complete"] is False
+
+
+async def test_incomplete_list_saved_again_stays_incomplete(manager, queue):
+    manager.save_owed_media(queue)
+    document = json.loads(_owed_file(manager).read_text(encoding="utf-8"))
+    document["items"][0]["path"] = "../x"
+    _write(manager, json.dumps(document, ensure_ascii=False))
+    again = SyncManager(manager.client, manager.output_dir)
+    loaded = again.load_owed_media()
+    assert loaded["complete"] is False
+
+    again.save_owed_media(loaded["items"])
+    assert SyncManager(manager.client, manager.output_dir).load_owed_media()["complete"] is False
+
+    again.clear_owed_media()
+    fresh = await _sync(again, ROWS)
+    again.save_owed_media(fresh)
+    assert again.load_owed_media()["complete"] is True
+
+
+def test_loaded_incomplete_marks_every_later_save_until_clear(manager):
+    _write(manager, json.dumps({"version": 1, "items": []}))
+    assert manager.load_owed_media()["complete"] is False
+
+    manager.save_owed_media([])
+    assert manager.load_owed_media()["complete"] is False
+
+    manager.clear_owed_media()
+    manager.save_owed_media([])
+    assert manager.load_owed_media()["complete"] is True
+
+
+async def test_save_without_a_file_that_holds_the_cursor_is_not_complete(manager, queue):
+    with capture_logs() as logs:
+        manager.save_owed_media(queue[1:])
+    assert [e["unknown_members"] for e in logs if e["event"] == "owed_media_saved_incomplete"] == [1]
+    assert manager.load_owed_media()["complete"] is False
+
+    manager.clear_owed_media()
+    _land(queue[0])  # on disk, so it holds nothing
+    manager.save_owed_media(queue[1:])
+    assert manager.load_owed_media()["complete"] is True
+
+
+async def test_hold_this_manager_neither_queued_nor_loaded_is_not_complete(manager, queue):
+    other = SyncManager(manager.client, manager.output_dir)
+    other.save_owed_media(queue)
+    assert other.load_owed_media()["complete"] is False
+
+
+async def test_whole_list_loaded_and_saved_again_stays_complete(manager, queue):
+    manager.save_owed_media(queue)
+    again = SyncManager(manager.client, manager.output_dir)
+    loaded = again.load_owed_media()
+
+    again.save_owed_media(loaded["items"])
+    assert again.load_owed_media()["complete"] is True
+
+    again.save_owed_media(loaded["items"][1:])
+    assert again.load_owed_media()["complete"] is False
+
+
 def test_entry_pointing_outside_the_archive_is_refused(manager):
     _write_items(manager, {**GOOD, "path": "../../x"})
 
@@ -325,6 +416,17 @@ def test_clear_removes_the_temp_files_of_a_killed_save(manager):
 
     assert not _owed_file(manager).exists() and not leftover.exists()
     assert other.exists()
+
+
+def test_list_is_removed_when_the_temp_files_cannot_be_listed(manager, monkeypatch):
+    _write(manager, "{}")
+    monkeypatch.setattr("pathlib.Path.glob", MagicMock(side_effect=PermissionError("denied")))
+
+    with capture_logs() as logs:
+        manager.clear_owed_media()
+
+    assert not _owed_file(manager).exists()
+    assert [e["event"] for e in logs] == ["owed_media_not_cleared"]
 
 
 def test_failed_write_read_and_removal_are_not_raised(manager):

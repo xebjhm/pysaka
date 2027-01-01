@@ -736,7 +736,7 @@ loses them. Save the queue before downloading, and the next run can finish those
 ```python
 # Next run, before reading the timelines: finish what the last one left.
 owed = manager.load_owed_media()
-tracker = None
+tracker = None                                      # build it now, before any sync_member
 if owed["complete"]:
     tracker = MediaCursorTracker(manager, owed["items"] + owed["expired_items"])
 owed_run = MediaRun()                               # a run of its own, never settled
@@ -745,6 +745,7 @@ for member_dir, by_id in metadata.items():          # write the metadata before 
     await manager.update_message_metadata(member_dir / "messages.json", by_id)
 if tracker:
     tracker.settle(owed["items"])
+manager.clear_owed_media()                          # always, before the first sync_member
 
 # Then sync as usual, with the new queue saved until it is downloaded.
 ...                                                 # sync_member calls fill `queue`
@@ -753,14 +754,22 @@ manager.save_owed_media(queue)                      # replaces the list
 manager.clear_owed_media()
 ```
 
+**Rule:** once the owed items are settled, call `clear_owed_media()` before the first `sync_member`.
+
 - `save_owed_media` writes `<output_dir>/media_owed.json` (`SyncManager.OWED_MEDIA_FILE`), with `path` and
   `member_dir` relative to `output_dir`, and `"complete"`. **Each save replaces the list**: owed items you
   still want (also `expired_items`) and that the new queue does not hold must be saved together with it,
-  in one call. Do not save a list that was loaded with `complete` False back on its own: the new file would
-  claim to be complete. Values of extra keys you add to an item must be JSON. An item without a usable
+  in one call. Values of extra keys you add to an item must be JSON. An item without a usable
   `path`, or with a `path` or `member_dir` that is not below `output_dir`, is left out, the file then says
   `"complete": false`, and `owed_media_not_saved` counts it per `reason` (`no_path`, `bad_path`,
-  `outside_output_dir`). It logs `media_url_lifetime` (`min_seconds`, `max_seconds`, `unknown`). Returns
+  `outside_output_dir`).
+- The file says `"complete": true` only when a tracker built from it would know every file that holds a
+  cursor back. `save_owed_media` writes `false` (and logs `owed_media_saved_incomplete`) when it left an
+  item out; when a held member of the queue has files this manager queued (or loaded in a complete list)
+  that are neither in the queue nor on disk; when it did not queue or load that member's hold at all (e.g.
+  a queue kept from another manager); and, after `load_owed_media` returned `complete` False, until
+  `clear_owed_media`. It also records each member's hold (`holds`).
+- `save_owed_media` logs `media_url_lifetime` (`min_seconds`, `max_seconds`, `unknown`). Returns
   `False` when the write failed; raises `StorageFullError` when the drive is full. **The file holds signed
   media URLs**: do not copy it out of the archive, and remove it with `clear_owed_media`.
 - `load_owed_media` returns `{"items", "expired_items", "total", "saved", "expired", "refused",
@@ -772,8 +781,9 @@ manager.clear_owed_media()
     exist. Entries saved twice come back twice.
   - **Build a `MediaCursorTracker` only when `complete` is True, and from `items + expired_items`**: a file
     the tracker does not know cannot hold a cursor, which would then move past media still missing. When
-    `complete` is False (an entry was refused, or the save left items out), download `items` without a
-    tracker: the cursor stays held, and the next history read queues everything again.
+    `complete` is False (an entry was refused, the file does not say it is complete, or a member's hold
+    changed since the save, e.g. a sync ran and was stopped before it saved its own list), download
+    `items` without a tracker: the cursor stays held, and the next history read queues everything again.
   - Without a list (no file, or it cannot be read or has another version: `owed_media_unreadable` with a
     `reason`) both lists are empty and `complete` is True. The file is not changed.
 - Give the owed items a `MediaRun` of their own and do **not** settle it: a dead link without an `Expires`

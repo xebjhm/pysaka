@@ -297,6 +297,11 @@ class SyncManager:
         # never finalizes leaves the flags and cursors unset.
         self._pending_backfill: dict[str, tuple[list[Path], bool]] = {}
         self._pending_letters: dict[str, tuple[list[Path], str]] = {}
+        # For the owed media list (save_owed_media). state_key -> (hold mark, the files
+        # the hold depends on), as this manager queued them or loaded them whole.
+        self._holders: dict[str, tuple[list[Any], set[Path]]] = {}
+        # A loaded list was not whole: nothing saved is, until clear_owed_media.
+        self._owed_incomplete = False
         self.load_sync_state()
 
     def load_sync_state(self) -> None:
@@ -2161,6 +2166,8 @@ class SyncManager:
             for item in media_queue[queued_before:]:
                 # Lets process_media_queue count failed tries and MediaCursorTracker find the member.
                 item["state_key"] = state_key
+            # Taken now: other members append to a shared queue during the awaits below.
+            queued_paths = {item["path"] for item in media_queue[queued_before:]}
             # A hold of an earlier sync says nothing about the rows read now. If this sync
             # stops before update_sync_state, its queue must not release that hold: a row
             # that failed to normalize queued no media.
@@ -2259,6 +2266,7 @@ class SyncManager:
                     release_ts = newest_ts
                     newest_ts = earliest_pending_media_ts
             self.update_sync_state(gid, mid, max_id, len(merged), last_ts=newest_ts, release_ts=release_ts)
+            self._holders[state_key] = (self._hold_mark(state_key), queued_paths)
 
             if on_new_messages is not None and new_msgs and not recovering and not ignore_cursor:
                 member_info = {
@@ -2845,9 +2853,19 @@ class SyncManager:
         a ``path`` or ``member_dir`` that is not a path, or with one that is not
         below ``output_dir``, is left out: ``complete`` is then False, and
         ``owed_media_not_saved`` gives a ``count`` per ``reason`` (``no_path``,
-        ``bad_path``, ``outside_output_dir``). Save the whole queue: a loaded list
-        is taken to hold every file that holds a cursor back. The file holds the signed media URLs: it stays in the
-        archive folder and is removed by :meth:`clear_owed_media`. Logs
+        ``bad_path``, ``outside_output_dir``).
+
+        The file also keeps, per member of the items, the cursor hold at this
+        moment (``"holds"``: ``media_hold_release_ts`` and ``last_sync``).
+        ``complete`` is also False, logged as ``owed_media_saved_incomplete``, when
+        a held member of ``queue`` has files that may be missing from it: this
+        manager must have queued them (:meth:`sync_member`) or loaded them in a
+        complete list, and each must be in ``queue`` or on disk. And it stays False
+        after :meth:`load_owed_media` returned ``complete`` False, until
+        :meth:`clear_owed_media`.
+
+        The file holds the signed media URLs: it stays in the archive folder and
+        is removed by :meth:`clear_owed_media`. Logs
         ``media_url_lifetime`` (seconds until the URLs of ``queue`` expire, see
         :func:`pysaka.url_lifetime_seconds`). Blocking.
 
@@ -2886,13 +2904,45 @@ class SyncManager:
         for reason, count in left_out.items():
             if count:
                 logger.warning("owed_media_not_saved", reason=reason, count=count)
+        keys = {item["state_key"] for item in items if isinstance(item.get("state_key"), str)}
+        paths = {Path(item["path"]) for item in queue if isinstance(item.get("path"), (str, Path))}
+        unknown = sum(1 for key in keys if not self._knows_every_holder(key, paths))
+        complete = len(items) == len(queue) and not unknown and not self._owed_incomplete
+        if not complete:
+            logger.info(
+                "owed_media_saved_incomplete",
+                left_out=len(queue) - len(items),
+                unknown_members=unknown,
+                loaded_incomplete=self._owed_incomplete,
+            )
         document = {
             "version": 1,
             "saved_at": datetime.now(timezone.utc).isoformat(),
-            "complete": len(items) == len(queue),
+            "complete": complete,
+            "holds": {key: self._hold_mark(key) for key in sorted(keys)},
             "items": items,
         }
         return self._atomic_write_json(self.output_dir / self.OWED_MEDIA_FILE, document)
+
+    def _hold_mark(self, state_key: str) -> list[Any]:
+        """What identifies the member's cursor hold: ``[media_hold_release_ts, last_sync]``.
+
+        ``last_sync`` tells two syncs apart that ended on the same release value.
+        """
+        entry = self.sync_state.get(state_key)
+        if not isinstance(entry, dict):
+            entry = {}
+        return [entry.get("media_hold_release_ts"), entry.get("last_sync")]
+
+    def _knows_every_holder(self, state_key: str, paths: set[Path]) -> bool:
+        """True when no file that holds the member's cursor can be missing from ``paths``."""
+        mark = self._hold_mark(state_key)
+        if mark[0] is None:  # no hold: nothing a tracker could release
+            return True
+        known = self._holders.get(state_key)
+        if known is None or known[0] != mark:
+            return False
+        return all(path in paths or media_file_is_present(path) for path in known[1])
 
     def load_owed_media(self) -> dict[str, Any]:
         """The media that :meth:`save_owed_media` saved and that is still owed.
@@ -2904,9 +2954,13 @@ class SyncManager:
 
             MediaCursorTracker(manager, loaded["items"] + loaded["expired_items"])
 
-        A file the tracker does not know cannot hold a cursor. When ``complete`` is
-        False, download ``items`` without a tracker: the cursor stays held, and the
-        next history read queues everything again.
+        A file the tracker does not know cannot hold a cursor. Build it at once, before
+        any :meth:`sync_member` call. When ``complete`` is False, download ``items``
+        without a tracker: the cursor stays held, and the next history read queues
+        everything again.
+
+        A list that is not complete also makes every later :meth:`save_owed_media`
+        of this manager write ``complete`` False, until :meth:`clear_owed_media`.
 
         The file is not changed. It is treated as untrusted: a bad entry is
         refused, never raised.
@@ -2923,7 +2977,9 @@ class SyncManager:
             below ``output_dir/messages``, whose ``path`` is not below its
             ``member_dir``, or whose folder cannot exist (a file in the way, or
             checking it fails). ``complete`` is False when an entry was refused, or
-            the file does not say ``"complete": true`` (the save left items out).
+            the file does not say ``"complete": true``, or a member's cursor hold in
+            ``sync_state`` is not the one the file was saved with (a sync ran since,
+            or the hold was released).
             Without a list (no file, or it cannot be read, is not such a document
             or has another version: ``owed_media_unreadable`` with a ``reason``)
             both lists are empty, the counts zero and ``complete`` True. Blocking
@@ -2972,7 +3028,19 @@ class SyncManager:
                 result["expired_items"].append(item)
                 continue
             result["items"].append(item)
-        result["complete"] = result["refused"] == 0 and document.get("complete") is True
+        holds = document.get("holds")
+        if not isinstance(holds, dict):
+            holds = {}
+        owed = [*result["items"], *result["expired_items"]]
+        keys = set(holds) | {item["state_key"] for item in owed if "state_key" in item}
+        marks = {key: self._hold_mark(key) for key in keys}
+        stale = sum(1 for key in keys if holds.get(key) != marks[key])
+        result["complete"] = result["refused"] == 0 and document.get("complete") is True and not stale
+        if result["complete"]:
+            for key in keys:
+                self._holders[key] = (marks[key], {item["path"] for item in owed if item.get("state_key") == key})
+        else:
+            self._owed_incomplete = True
         logger.info(
             "owed_media_loaded",
             total=result["total"],
@@ -2981,6 +3049,7 @@ class SyncManager:
             expired=result["expired"],
             refused=result["refused"],
             complete=result["complete"],
+            changed_holds=stale,
         )
         return result
 
@@ -3051,16 +3120,29 @@ class SyncManager:
 
         Also removes the temp files (``media_owed.<8 hex digits>.tmp``, signed URLs
         too) that a process killed during a save left. A failure is logged
-        (``owed_media_not_cleared``), not raised.
+        (``owed_media_not_cleared``), not raised. Once the list is gone, a later
+        save can say ``complete`` True again (see :meth:`load_owed_media`).
         """
         target = self.output_dir / self.OWED_MEDIA_FILE
-        # The temp names of _atomic_write_json.
-        leftovers = self.output_dir.glob(f"{target.stem}.{'[0-9a-f]' * 8}.tmp")
-        for file in (target, *leftovers):
+
+        def remove(file: Path) -> bool:
             try:
                 file.unlink(missing_ok=True)
+                return True
             except OSError as e:
                 logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
+                return False
+
+        if remove(target):
+            self._owed_incomplete = False
+        try:
+            # The temp names of _atomic_write_json.
+            leftovers = list(self.output_dir.glob(f"{target.stem}.{'[0-9a-f]' * 8}.tmp"))
+        except OSError as e:
+            logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
+            return
+        for file in leftovers:
+            remove(file)
 
     async def update_message_metadata(self, messages_file: Path, metadata: dict[int, dict[str, Any]]) -> None:
         """
