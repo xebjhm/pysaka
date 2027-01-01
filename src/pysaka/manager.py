@@ -19,7 +19,14 @@ import structlog
 from . import profile_images, roster
 from .client import Client
 from .config import MEDIA_GIVE_UP_INTERVAL, MEDIA_GIVE_UP_TRIES
-from .exceptions import RefreshFailedError, SessionExpiredError, StorageFullError, is_disk_full
+from .exceptions import (
+    RefreshFailedError,
+    SessionExpiredError,
+    StorageFullError,
+    disk_full_raises,
+    is_disk_full,
+    raise_if_disk_full,
+)
 from .media import get_audio_metadata, get_media_dimensions
 from .net_policy import as_int_id, is_contained, media_url_refusal
 from .utils import (
@@ -291,10 +298,7 @@ class SyncManager:
             )
             return False
         except Exception as e:
-            if is_disk_full(e):
-                where = "messages" if target.name in ("messages.json", "letters.json") else "state"
-                logger.error("storage_full", where=where)
-                raise StorageFullError() from e
+            raise_if_disk_full(e, "messages" if target.name in ("messages.json", "letters.json") else "state")
             logger.error("Failed to write file", file=_short_path(target), error_type=type(e).__name__)
             return False
         finally:
@@ -880,10 +884,14 @@ class SyncManager:
         warning with group id, member id and the error type; the caller must then
         skip the member without writing anything or moving a cursor, so the next
         sync retries the rename instead of creating a second folder.
+
+        Raises:
+            StorageFullError: the drive is full.
         """
         try:
             return self._ensure_member_dir(self._ensure_group_dir(group), member_id, name)
         except OSError as e:
+            raise_if_disk_full(e, "messages")
             logger.warning(
                 "Sync skipped: folder rename failed",
                 group_id=group["id"],
@@ -1034,7 +1042,7 @@ class SyncManager:
         (``OSError``, e.g. a file locked on Windows), a warning with group id,
         member id and error type is logged and 0 is returned: nothing is written,
         the cursor is untouched and profile images are skipped, so the next sync
-        retries the rename.
+        retries the rename. A full drive raises ``StorageFullError`` instead.
 
         Returns:
             Number of messages processed in this run (includes re-fetched
@@ -1453,7 +1461,7 @@ class SyncManager:
                 so callers should wrap the call. A failed fetch does not raise: it
                 logs and returns 0 (a corrupt ``letters.json`` is already set aside
                 by then, so the next call rebuilds it). A failed folder rename does
-                not raise either: a warning with group id, member id and error type
+                not raise either (except on a full drive): a warning with group id, member id and error type
                 is logged and 0 returned, nothing is written and the letters cursor
                 is untouched.
 
@@ -1575,7 +1583,8 @@ class SyncManager:
             if renamed is None:
                 return 0
             member_dir = renamed
-            member_dir.mkdir(parents=True, exist_ok=True)
+            with disk_full_raises("messages"):
+                member_dir.mkdir(parents=True, exist_ok=True)
             try:
                 wrote, added = await asyncio.to_thread(self._locked_update, letters_file, mutate)
             except ValueError:
@@ -1723,6 +1732,9 @@ class SyncManager:
 
         Returns:
             ``{"downloaded": n, "skipped": n, "failed": n}``.
+
+        Raises:
+            StorageFullError: the drive is full (a download or the index write).
         """
         urls = profile_images.image_urls(group, member)
         root = member_dir / profile_images.DIR_NAME
@@ -1756,7 +1768,8 @@ class SyncManager:
             return profile_images.merge_index(current, archived, urls, now_iso), None
 
         if urls or (root / profile_images.INDEX_NAME).exists():
-            root.mkdir(parents=True, exist_ok=True)
+            with disk_full_raises("state"):
+                root.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(
                 self._locked_update, root / profile_images.INDEX_NAME, mutate, on_corrupt="quarantine"
             )
@@ -1867,9 +1880,10 @@ class SyncManager:
         if renamed is None:
             return None
         member_dir = renamed
-        member_dir.mkdir(parents=True, exist_ok=True)
-        for t in ["picture", "video", "voice"]:
-            (member_dir / t).mkdir(exist_ok=True)
+        with disk_full_raises("messages"):
+            member_dir.mkdir(parents=True, exist_ok=True)
+            for t in ["picture", "video", "voice"]:
+                (member_dir / t).mkdir(exist_ok=True)
 
         last_ts = self.get_last_ts(gid, mid)
         logger.info("Syncing member", member=mname, member_id=mid, last_ts=last_ts)

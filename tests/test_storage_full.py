@@ -197,3 +197,59 @@ def test_full_drive_and_full_quota_are_recognised():
     windows = OSError("x")
     windows.winerror = 112
     assert is_disk_full(windows) is True
+
+
+PICTURE = {"id": 1, "type": "picture", "file": "https://cdn.example.com/a.jpg"}
+
+
+@pytest.fixture
+def full_disk_folders(manager, monkeypatch):
+    """No folder can be created any more (asks for ``manager`` first, so its own exist)."""
+    monkeypatch.setattr("pathlib.Path.mkdir", _no_space)
+
+
+async def test_sync_member_folder_creation_raises_storage_full(manager, full_disk_folders):
+    with capture_logs() as logs, pytest.raises(StorageFullError) as err:
+        await manager.sync_member(MagicMock(), GROUP, MEMBER, [], prefetched_messages=_rows())
+
+    assert err.value.__cause__.errno == errno.ENOSPC
+    assert _storage_full_logs(logs) == [("messages", "error")]
+
+
+async def test_sync_member_folder_rename_raises_storage_full(manager, monkeypatch):
+    (manager._member_dir_path(GROUP, MEMBER).parent / "134 旧名").mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.rename", _no_space)
+
+    with pytest.raises(StorageFullError):
+        await manager.sync_member(MagicMock(), GROUP, MEMBER, [], prefetched_messages=_rows())
+
+
+@pytest.mark.parametrize("call", ["download_file", "download_message_media"])
+async def test_download_folder_creation_raises_storage_full(manager, tmp_path, full_disk_folders, call):
+    session = _session(200, b"JPEG")
+
+    with capture_logs() as logs, pytest.raises(StorageFullError):
+        if call == "download_file":
+            await manager.client.download_file(session, PICTURE["file"], tmp_path / "new" / "a.jpg")
+        else:
+            await manager.client.download_message_media(session, PICTURE, tmp_path)
+
+    assert session.get.call_count == 0
+    assert _storage_full_logs(logs) == [("download", "error")]
+
+
+async def test_download_message_media_lets_storage_full_through(manager, tmp_path, full_disk_downloads):
+    with capture_logs() as logs, pytest.raises(StorageFullError):
+        await manager.client.download_message_media(_session(200, b"JPEG"), PICTURE, tmp_path)
+
+    assert _storage_full_logs(logs) == [("download", "error")]
+    assert not [e for e in logs if e["event"] == "Message media download error"]
+
+
+async def test_media_queue_prefers_storage_full_over_another_error(manager):
+    queue: list = []
+    await manager.sync_member(MagicMock(), GROUP, MEMBER, queue, prefetched_messages=_picture_rows(2))
+    manager.client.download_file = AsyncMock(side_effect=[RuntimeError("boom"), StorageFullError()])
+
+    with pytest.raises(StorageFullError):
+        await manager.process_media_queue(MagicMock(), queue)

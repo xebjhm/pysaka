@@ -1,5 +1,11 @@
+import contextlib
 import errno
+from collections.abc import Iterator
 from typing import Optional
+
+import structlog
+
+logger = structlog.get_logger()
 
 # EDQUOT (a user's quota is used up) does not exist on every platform.
 _DISK_FULL_ERRNOS = tuple(n for n in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if n is not None)
@@ -103,3 +109,23 @@ def is_disk_full(exc: BaseException) -> bool:
     if not isinstance(exc, OSError):
         return False
     return exc.errno in _DISK_FULL_ERRNOS or getattr(exc, "winerror", None) == _WINDOWS_ERROR_DISK_FULL
+
+
+def raise_if_disk_full(exc: BaseException, where: str) -> None:
+    """Raise ``StorageFullError`` from ``exc`` (logged as ``storage_full``) when :func:`is_disk_full`.
+
+    ``where`` is ``"download"``, ``"messages"`` or ``"state"``.
+    """
+    if is_disk_full(exc):
+        logger.error("storage_full", where=where)
+        raise StorageFullError() from exc
+
+
+@contextlib.contextmanager
+def disk_full_raises(where: str) -> Iterator[None]:
+    """:func:`raise_if_disk_full` for an ``OSError`` of the block; others pass unchanged."""
+    try:
+        yield
+    except OSError as e:
+        raise_if_disk_full(e, where)
+        raise

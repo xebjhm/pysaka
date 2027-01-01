@@ -436,7 +436,8 @@ Sync one member's messages, queue their media, and archive the member's profile 
   new one in the affected `messages.json` (the member's, or every member folder's for a room
   rename), keeping the value's own `\` or `/` separators (`media_file` is relative to
   `output_dir` with the separator of the OS that wrote it). Other values and fields are untouched.
-  A failure to rewrite is logged (file and error type) and does not fail the sync. If the rename
+  A failure to rewrite is logged (file and error type) and does not fail the sync, except on a full
+  drive (`StorageFullError`). If the rename
   itself fails (`OSError`, e.g. a file locked on Windows), a warning with group id, member id and
   error type is logged and `sync_member` returns 0: nothing is written, the cursor is untouched and
   profile images are skipped, so the next sync retries the rename.
@@ -465,6 +466,7 @@ image (`member.phone_image`) into `member_dir/profile_images/<kind>/<basename>` 
 stored without their query string and fragment, so CDN signatures never reach the disk. Kinds are
 `thumbnail`, `phone_image` and `group_thumbnail`. Called automatically by `sync_member`, where a
 failure is logged and never affects the result or the cursor. Returns `{"downloaded", "skipped", "failed"}`.
+- **Raises**: `StorageFullError` when the drive is full (a download or the `index.json` write).
 - An unreadable `index.json` is renamed to `index.json.corrupt-<UTC timestamp>` (kept for
   inspection; a warning with the file name is logged) and a fresh index is built: the old history
   entries and `first_seen` values are not carried over (the image files stay on disk).
@@ -544,7 +546,7 @@ thumbnail's size. Returns the number of letters that were not in `letters.json` 
 missing file).
 - **Raises**: `SessionExpiredError` / `RefreshFailedError` / `StorageFullError` propagate. A failed fetch does not raise:
   it logs and returns 0 (a corrupt `letters.json` is already set aside by then, so the next call
-  rebuilds it). A failed folder rename does not raise either: a warning with group id, member id
+  rebuilds it). A failed folder rename does not raise either (except on a full drive): a warning with group id, member id
   and error type is logged and 0 returned, nothing is written and the letters cursor is untouched.
   `OSError` from file I/O after the fetch can propagate (like `backfill_past_messages`), so callers
   should wrap the call.

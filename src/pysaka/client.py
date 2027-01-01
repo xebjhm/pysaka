@@ -26,7 +26,9 @@ from .exceptions import (
     RefreshFailedError,
     SessionExpiredError,
     StorageFullError,
+    disk_full_raises,
     is_disk_full,
+    raise_if_disk_full,
 )
 from .net_policy import as_int_id, media_url_refusal, secure_media_url
 from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is_present
@@ -1508,7 +1510,8 @@ class Client:
             return False
         url = secure_media_url(url)
 
-        filepath.parent.mkdir(parents=True, exist_ok=True)
+        with disk_full_raises("download"):
+            filepath.parent.mkdir(parents=True, exist_ok=True)
         tmp = filepath.with_name(filepath.name + ".part")
         last_err: Optional[str] = None
         last_err_is_type = False  # last_err is an exception type name, not a reason
@@ -1541,8 +1544,7 @@ class Client:
                 if is_disk_full(e):  # another attempt cannot succeed
                     with contextlib.suppress(OSError):
                         tmp.unlink(missing_ok=True)
-                    logger.error("storage_full", where="download")
-                    raise StorageFullError() from e
+                    raise_if_disk_full(e, "download")
                 # str(e) can embed the signed URL, so only the exception type is kept.
                 last_err, last_err_is_type = type(e).__name__, True
                 logger.warning("Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1)
@@ -1630,6 +1632,7 @@ class Client:
         except StorageFullError:
             raise
         except Exception as e:
+            raise_if_disk_full(e, "download")
             logger.error("Message media download error", error_type=type(e).__name__)
 
         return None
