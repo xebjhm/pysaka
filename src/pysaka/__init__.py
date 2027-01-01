@@ -1,5 +1,5 @@
 from .auth import BrowserAuth
-from .client import Client, Group
+from .client import Client, Group, url_lifetime_seconds
 from .config import (
     MEDIA_DOWNLOAD_CONCURRENCY_INCREMENTAL,
     MEDIA_DOWNLOAD_CONCURRENCY_INITIAL,
@@ -31,6 +31,7 @@ __all__ = [
     "Group",
     "BrowserAuth",
     "sanitize_name",
+    "url_lifetime_seconds",
     "SyncManager",
     "MediaRun",
     "MediaCursorTracker",

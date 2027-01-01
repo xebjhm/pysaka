@@ -17,7 +17,7 @@ import aiohttp
 import structlog
 
 from . import profile_images, roster
-from .client import Client
+from .client import Client, url_lifetime_seconds
 from .config import MEDIA_GIVE_UP_INTERVAL, MEDIA_GIVE_UP_TRIES
 from .exceptions import (
     RefreshFailedError,
@@ -269,6 +269,9 @@ class SyncManager:
 
     Handles state tracking, message fetching, deduplication, and media downloading.
     """
+
+    # The media queue saved for the next run (save_owed_media), inside output_dir.
+    OWED_MEDIA_FILE = "media_owed.json"
 
     def __init__(self, client: Client, output_dir: Path):
         """
@@ -2830,6 +2833,172 @@ class SyncManager:
             self.save_sync_state()  # logs its own failure; the tries are then counted again
         logger.info("Media run settled", held=held, fetched=fetched, counted=counted)
         return {"held": held, "fetched": fetched, "counted": counted}
+
+    def save_owed_media(self, queue: list[dict[str, Any]]) -> bool:
+        """Save a media queue, so that the next run can download what is still owed.
+
+        Writes ``<output_dir>/media_owed.json`` (``OWED_MEDIA_FILE``), replacing the
+        list saved before: ``{"version": 1, "saved_at": <UTC ISO>, "items": [...]}``,
+        each item with all of its keys, ``path`` and ``member_dir`` relative to
+        ``output_dir``. An item without a ``path``, or whose ``path`` or
+        ``member_dir`` is not below ``output_dir``, is left out (``owed_media_not_saved``
+        with its ``count``). The file holds the signed media URLs: it stays in the
+        archive folder and is removed by :meth:`clear_owed_media`. Logs
+        ``media_url_lifetime`` (seconds until the URLs of ``queue`` expire, see
+        :func:`pysaka.url_lifetime_seconds`). Blocking.
+
+        Returns:
+            True when the file was written, False when the write failed (logged).
+
+        Raises:
+            StorageFullError: the drive is full; the file keeps its previous content.
+        """
+        lifetimes = [url_lifetime_seconds(item.get("url", "")) for item in queue]
+        known = [seconds for seconds in lifetimes if seconds is not None]
+        logger.info(
+            "media_url_lifetime",
+            min_seconds=min(known, default=None),
+            max_seconds=max(known, default=None),
+            unknown=len(lifetimes) - len(known),
+        )
+        items: list[dict[str, Any]] = []
+        for item in queue:
+            stored = dict(item)
+            try:
+                stored["path"] = Path(item["path"]).relative_to(self.output_dir).as_posix()
+                if item.get("member_dir") is not None:
+                    stored["member_dir"] = Path(item["member_dir"]).relative_to(self.output_dir).as_posix()
+            except (KeyError, TypeError, ValueError):
+                continue
+            items.append(stored)
+        if len(items) < len(queue):
+            logger.warning("owed_media_not_saved", reason="outside_output_dir", count=len(queue) - len(items))
+        document = {"version": 1, "saved_at": datetime.now(timezone.utc).isoformat(), "items": items}
+        return self._atomic_write_json(self.output_dir / self.OWED_MEDIA_FILE, document)
+
+    def load_owed_media(self) -> dict[str, Any]:
+        """The media that :meth:`save_owed_media` saved and that can still be downloaded.
+
+        The items go to :meth:`process_media_queue`, :meth:`settle_media_run` and
+        :class:`MediaCursorTracker` like freshly queued ones. The file is not
+        changed. It is treated as untrusted: a bad entry is refused, never raised.
+
+        Returns:
+            ``{"items": [...], "total": n, "saved": n, "expired": n, "refused": n}``.
+            ``items`` have the saved keys, ``path`` and ``member_dir`` as ``Path``
+            below ``output_dir``. ``total`` counts the entries of the file and the
+            others those left out: ``saved`` the file is already on disk,
+            ``expired`` the URL is past its ``Expires``, ``refused`` the entry is
+            malformed or its ``path`` or ``member_dir`` is absolute, holds ``..``
+            or resolves (links followed) to somewhere not below ``output_dir``.
+            All zero when there is no file, or when it cannot be read, is not such
+            a document or has another version (``owed_media_unreadable`` with a
+            ``reason``). Blocking (looks at the disk).
+        """
+        result: dict[str, Any] = {"items": [], "total": 0, "saved": 0, "expired": 0, "refused": 0}
+        try:
+            with open(self.output_dir / self.OWED_MEDIA_FILE, encoding="utf-8") as f:
+                document = json.load(f)
+        except FileNotFoundError:
+            return result
+        except (OSError, ValueError, RecursionError) as e:
+            reason = "read_error" if isinstance(e, OSError) else "not_json"
+            logger.warning("owed_media_unreadable", reason=reason, error_type=type(e).__name__)
+            return result
+        if not isinstance(document, dict) or document.get("version") != 1:
+            reason = "version" if isinstance(document, dict) else "not_an_object"
+            logger.warning("owed_media_unreadable", reason=reason)
+            return result
+        entries = document.get("items")
+        if not isinstance(entries, list):
+            logger.warning("owed_media_unreadable", reason="no_item_list")
+            return result
+
+        result["total"] = len(entries)
+        root = self.output_dir.resolve()
+        for entry in entries:
+            item = self._owed_item(entry, root)
+            if item is None:
+                result["refused"] += 1
+                continue
+            if media_file_is_present(item["path"]):
+                result["saved"] += 1
+                continue
+            lifetime = url_lifetime_seconds(item["url"])
+            if lifetime is not None and lifetime <= 0:
+                result["expired"] += 1
+                continue
+            result["items"].append(item)
+        logger.info(
+            "owed_media_loaded",
+            total=result["total"],
+            remaining=len(result["items"]),
+            saved=result["saved"],
+            expired=result["expired"],
+            refused=result["refused"],
+        )
+        return result
+
+    def _owed_item(self, entry: Any, root: Path) -> Optional[dict[str, Any]]:
+        """The queue item of one saved entry, or None when it is malformed or leaves ``root``."""
+        if not isinstance(entry, dict) or "timestamp" not in entry:
+            return None
+        url = entry.get("url")
+        if not isinstance(url, str) or not url:
+            return None
+        if not isinstance(entry["timestamp"], (str, type(None))):
+            return None
+        if any(key in entry and not isinstance(entry[key], str) for key in ("media_type", "kind")):
+            return None
+        if "message_id" in entry and (type(entry["message_id"]) is not int or entry["message_id"] < 0):
+            return None
+        # process_media_queue and MediaCursorTracker read message_id of items with these keys.
+        has_member_dir = entry.get("member_dir") is not None
+        if (has_member_dir or "state_key" in entry) and "message_id" not in entry:
+            return None
+        if "state_key" in entry:
+            state_key = entry["state_key"]
+            if not isinstance(state_key, str):
+                return None
+            gid, _, mid = state_key.partition("_")
+            if as_int_id(gid) is None or as_int_id(mid) is None:
+                return None
+        path = self._owed_path(entry.get("path"), root)
+        if path is None:
+            return None
+        item = {**entry, "path": path}
+        if has_member_dir:
+            member_dir = self._owed_path(entry["member_dir"], root)
+            if member_dir is None:
+                return None
+            item["member_dir"] = member_dir
+        return item
+
+    def _owed_path(self, value: Any, root: Path) -> Optional[Path]:
+        """``output_dir / value`` for a saved relative path that stays below ``root``, else None."""
+        if not isinstance(value, str) or "\x00" in value:
+            return None
+        relative = Path(value)
+        if relative.anchor or ".." in relative.parts:
+            return None
+        path = self.output_dir / relative
+        try:
+            value.encode("utf-8")  # a lone surrogate cannot name a file
+            # Resolved, so that a link inside the archive cannot lead out of it.
+            inside = is_contained(path.resolve(), root, strict=True)
+        except (OSError, ValueError, RuntimeError):  # RuntimeError: a link loop
+            return None
+        return path if inside else None
+
+    def clear_owed_media(self) -> None:
+        """Remove the list saved by :meth:`save_owed_media`, if there is one.
+
+        A failure is logged (``owed_media_not_cleared``), not raised.
+        """
+        try:
+            (self.output_dir / self.OWED_MEDIA_FILE).unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
 
     async def update_message_metadata(self, messages_file: Path, metadata: dict[int, dict[str, Any]]) -> None:
         """

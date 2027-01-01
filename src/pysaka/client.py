@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Optional, Union, overload
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import aiofiles
 import aiohttp
@@ -190,6 +190,26 @@ def _redact_url(url: str) -> str:
         port = None
     netloc = f"{host}:{port}" if host and port is not None else host
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def url_lifetime_seconds(url: str, now: Optional[float] = None) -> Optional[int]:
+    """Seconds until the ``Expires`` query value of a signed URL, negative when it is past.
+
+    ``Expires`` is read as epoch seconds; ``now`` (epoch seconds) defaults to the
+    current time. None when the URL has no such value, when the value is not a
+    number of at most 19 ASCII digits, or when the URL cannot be parsed. Never
+    raises for a bad URL, and logs nothing.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        values = parse_qs(urlsplit(url).query).get("Expires")
+    except ValueError:
+        return None
+    expires = as_int_id(values[0]) if values else None
+    if expires is None:
+        return None
+    return int(expires - (time.time() if now is None else now))
 
 
 def _int_or_none(value: Any) -> Optional[int]:

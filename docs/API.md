@@ -728,6 +728,41 @@ failures never count.
   `reason` (see `download_file`), `tries`, `given_up_at` (ISO, UTC). A file that is on disk by now is
   left out. Looks at the disk: call it off the event loop.
 
+#### `save_owed_media(queue: list) -> bool`, `load_owed_media() -> dict`, `clear_owed_media() -> None`
+Media URLs are signed and are not stored in `messages.json`, so a run that stops while it downloads
+loses them. Save the queue before downloading, and the next run can finish those files first.
+
+```python
+manager.save_owed_media(queue)                      # whole queue, before downloading
+...                                                 # download as usual
+manager.clear_owed_media()
+
+owed = manager.load_owed_media()                    # next run, before reading the timelines
+await manager.process_media_queue(session, owed["items"], run=run)
+```
+
+- `save_owed_media` writes `<output_dir>/media_owed.json` (`SyncManager.OWED_MEDIA_FILE`), replacing the
+  list saved before, with `path` and `member_dir` relative to `output_dir`. Values of extra keys you add
+  to an item must be JSON. An item whose `path` or `member_dir` is not below `output_dir` is left out
+  (`owed_media_not_saved`). It logs `media_url_lifetime` (`min_seconds`, `max_seconds`, `unknown`).
+  Returns `False` when the write failed; raises `StorageFullError` when the drive is full. **The file
+  holds signed media URLs**: do not copy it out of the archive, and remove it with `clear_owed_media`.
+- `load_owed_media` returns `{"items", "total", "saved", "expired", "refused"}`. `items` are queue items
+  with the saved keys (`path` and `member_dir` as `Path`), usable with `process_media_queue`,
+  `settle_media_run` and `MediaCursorTracker`. Left out and counted: `saved` (the file is on disk),
+  `expired` (the URL is past its `Expires`), `refused` (a malformed entry, or a path that is absolute,
+  holds `..` or resolves to somewhere not below `output_dir`). All zero without a file, or when it cannot
+  be read or has another version (`owed_media_unreadable`, with `reason`). It does not change the file.
+- `clear_owed_media` removes the file; a missing file is fine, and a failure is only logged.
+- All three block: they read or write the disk.
+- A URL that stopped working without an `Expires` to tell answers 403 or 404 as usual; the cursor that
+  the media holds back still asks for the file at the next sync.
+
+#### `url_lifetime_seconds(url: str, now: float = None) -> Optional[int]`
+`from pysaka import url_lifetime_seconds`. Seconds until the `Expires` query value (epoch seconds) of a
+signed URL, negative when it is past; `None` when the URL has no such value or it is not a number.
+`now` defaults to the current time.
+
 #### `update_message_metadata(messages_file: Path, metadata: dict[int, dict])`
 Write extracted media metadata back into a member's `messages.json` (atomic write, under the same
 per-file lock as `update_message_fields` and `sync_member`).
