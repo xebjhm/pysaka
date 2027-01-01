@@ -2977,9 +2977,9 @@ class SyncManager:
             below ``output_dir/messages``, whose ``path`` is not below its
             ``member_dir``, or whose folder cannot exist (a file in the way, or
             checking it fails). ``complete`` is False when an entry was refused, or
-            the file does not say ``"complete": true``, or a member's cursor hold in
-            ``sync_state`` is not the one the file was saved with (a sync ran since,
-            or the hold was released).
+            the file does not say ``"complete": true``, or a member that has a cursor
+            hold now has another one in ``sync_state`` than the file was saved with (a
+            sync ran since).
             Without a list (no file, or it cannot be read, is not such a document
             or has another version: ``owed_media_unreadable`` with a ``reason``)
             both lists are empty, the counts zero and ``complete`` True. Blocking
@@ -3034,7 +3034,9 @@ class SyncManager:
         owed = [*result["items"], *result["expired_items"]]
         keys = set(holds) | {item["state_key"] for item in owed if "state_key" in item}
         marks = {key: self._hold_mark(key) for key in keys}
-        stale = sum(1 for key in keys if holds.get(key) != marks[key])
+        # Without a hold now there is nothing to release: settle skips the member, and a
+        # later hold has another mark. A member that finished must not spoil the others.
+        stale = sum(1 for key in keys if marks[key][0] is not None and holds.get(key) != marks[key])
         result["complete"] = result["refused"] == 0 and document.get("complete") is True and not stale
         if result["complete"]:
             for key in keys:

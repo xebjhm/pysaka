@@ -9,14 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `SyncManager.save_owed_media(queue)`, `load_owed_media()` and
-  `clear_owed_media()`: keep the media queue on disk
-  (`media_owed.json` in the output directory), so that a run that stopped while
-  downloading can finish those files first next time. `load_owed_media` returns
-  the downloadable `items`, the `expired_items` (still owed) and `complete`;
-  build a `MediaCursorTracker` from both lists, and only when `complete` is
-  true (it is false when the list may no longer hold every file that holds a
-  cursor back). Call `clear_owed_media` before the next `sync_member`. Files already on disk and bad entries are left out and counted. The file
-  holds signed media URLs. See `docs/API.md`.
+  `clear_owed_media()`: keep the media queue on disk (`media_owed.json` in the
+  output directory), so that a run that stopped while downloading can finish
+  those files first next time. `load_owed_media` returns the downloadable
+  `items`, the `expired_items` (still owed) and `complete`; build a
+  `MediaCursorTracker` from both lists, and only when `complete` is true (it is
+  false when the list may no longer hold every file that holds a cursor back).
+  Call `clear_owed_media` before the next `sync_member`. Files already on disk
+  and bad entries are left out and counted. The file holds signed media URLs.
+  See `docs/API.md`.
 - `pysaka.url_lifetime_seconds(url)`: the seconds until a signed URL's
   `Expires`, or `None` when it has none.
 - `pysaka.StorageFullError` (a subclass of `SakaError`), raised when the drive

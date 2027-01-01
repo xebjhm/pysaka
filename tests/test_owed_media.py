@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from structlog.testing import capture_logs
-from test_media_cursor import GROUP, KEY, MEMBER, START, T1, T2, T3, T4, _land, _photo, _sync
+from test_media_cursor import GROUP, KEY, MEMBER, START, T1, T2, T3, T4, _land, _photo, _sync, _text
 from test_media_give_up import _session
 
 import pysaka
@@ -292,6 +292,25 @@ async def test_whole_list_loaded_and_saved_again_stays_complete(manager, queue):
 
     again.save_owed_media(loaded["items"][1:])
     assert again.load_owed_media()["complete"] is False
+
+
+async def test_member_that_finished_does_not_spoil_the_list_of_the_others(manager, queue):
+    other = {"id": 43, "name": "架空 月子"}
+    rows = [_photo(11, T1, 43), _photo(12, T2, 43), _text(13, T3, 43)]
+    await _sync(manager, rows, member=other, queue=queue)  # three files of 42, then two of 43
+    manager.save_owed_media(queue)
+    tracker = MediaCursorTracker(manager, queue)
+    await manager.process_media_queue(_session(200, b"JPEG"), queue[:3])
+    assert tracker.settle(queue[:3]) == {"advanced": 1, "released": 1, "held": 0}  # stopped here
+
+    again = SyncManager(manager.client, manager.output_dir)
+    loaded = again.load_owed_media()
+
+    assert (loaded["complete"], loaded["saved"], loaded["items"]) == (True, 3, queue[3:])
+    tracker = MediaCursorTracker(again, loaded["items"] + loaded["expired_items"])
+    await again.process_media_queue(_session(200, b"JPEG"), loaded["items"])
+    assert tracker.settle(loaded["items"]) == {"advanced": 1, "released": 1, "held": 0}
+    assert again.sync_state["7_43"]["last_sync_ts"] == T3
 
 
 def test_entry_pointing_outside_the_archive_is_refused(manager):

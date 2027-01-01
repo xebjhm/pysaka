@@ -781,8 +781,9 @@ manager.clear_owed_media()
     exist. Entries saved twice come back twice.
   - **Build a `MediaCursorTracker` only when `complete` is True, and from `items + expired_items`**: a file
     the tracker does not know cannot hold a cursor, which would then move past media still missing. When
-    `complete` is False (an entry was refused, the file does not say it is complete, or a member's hold
-    changed since the save, e.g. a sync ran and was stopped before it saved its own list), download
+    `complete` is False (an entry was refused, the file does not say it is complete, or a member that is
+    held now has another hold than at the save, e.g. a sync ran and was stopped before it saved its own
+    list; a hold released since, because the files arrived, does not count), download
     `items` without a tracker: the cursor stays held, and the next history read queues everything again.
   - Without a list (no file, or it cannot be read or has another version: `owed_media_unreadable` with a
     `reason`) both lists are empty and `complete` is True. The file is not changed.
