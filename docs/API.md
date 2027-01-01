@@ -5,7 +5,7 @@
 ### `BrowserAuth`
 Handles interactive login via Playwright.
 
-#### `login(group: Union[Group, str], headless: bool = False, user_data_dir: str = None, channel: str = None) -> Optional[LoginCredentials]`
+#### `login(group: Union[Group, str], headless: bool = False, user_data_dir: str = None, channel: str = None, *, on_failure: Callable[[str], None] = None) -> Optional[LoginCredentials]`
 - **group**: The target group (e.g., `Group.NOGIZAKA46` or `"nogizaka46"`).
 - **headless**: Run browser in background (default `False`). Interactive login
   needs a visible window — a fresh cookie-less headless context has no way to
@@ -15,6 +15,19 @@ Handles interactive login via Playwright.
   reusable session for `refresh_token_headless`; a fresh non-persistent context
   is launched when omitted.
 - **channel**: System browser channel (e.g., `'msedge'`, `'chrome'`).
+- **on_failure**: Keyword-only. Called once, before `None` is returned, with the
+  first of these that applies:
+  - `"offline"`: loading the sign-in page failed while it was still open, and no
+    token arrived;
+  - `"closed"`: the page or browser was closed, also while the sign-in page was
+    still loading;
+  - `"timeout"`: the wait for the sign-in ran out (300 s, or 45 s when `headless`);
+  - `"error"`: anything else.
+
+  It is not called on success, or when `login` raises (for example because the
+  browser could not be launched). A failed page load does not end the wait, so
+  `"offline"` arrives only after the window is closed or the wait runs out. An
+  exception raised by the callback is logged and ignored.
 - **Returns**: A `LoginCredentials` dict with `access_token`, `refresh_token`
   (`None` for web-only logins that never returned one), `cookies`, `app_id`,
   `user_agent`; or `None` if login failed.
@@ -188,9 +201,11 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 - **timestamp**: (Optional) Reserved, not used.
 - **retries**: Most attempts for one file before giving up.
 - **Returns**: `True` if success/exists.
-- **Writing**: the body is streamed to `<filepath>.part`, fsynced and then renamed to `filepath`. A failed or
-  cancelled download leaves neither file; a `.part` left by a killed process is not treated as downloaded and is
-  overwritten by the next download.
+- **Writing**: the body is streamed to `<filepath>.part`, fsynced and then renamed to `filepath`. While another
+  download of the same process is writing that temp file, `<filepath>.<8 hex digits>.part` is used instead. A failed
+  or cancelled download removes its own temp file. A `.part` left by a killed process is never treated as
+  downloaded: `<filepath>.part` is overwritten by the next download, one with hex digits stays on disk. On a file
+  system without `fsync` support (`EINVAL`, `ENOTSUP`) the sync is skipped and `fsync_unsupported` is logged.
 - **Timeouts**: each request fails after 30 s without a connection or 60 s without a byte
   (`MEDIA_CONNECT_TIMEOUT`, `MEDIA_READ_TIMEOUT` in `pysaka.config`), and is then retried. There is no total
   limit, and the session's own timeout does not apply.

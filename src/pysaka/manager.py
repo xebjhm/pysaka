@@ -33,6 +33,7 @@ from .utils import (
     CANCELED_STATES,
     _normalized_type,
     _short_path,
+    fsync_if_supported,
     get_media_extension,
     media_file_is_present,
     normalize_message,
@@ -263,8 +264,10 @@ class SyncManager:
         (see the messages.json / metadata writes). The shared ``sync_state`` writes
         deliberately do NOT offload: callers gather ``sync_member`` across groups, so
         running the mutate+serialize on the single event-loop thread is what keeps
-        ``self.sync_state`` race-free — at the cost of a brief loop stall only on the
-        rare Windows-lock retry.
+        ``self.sync_state`` race-free — at the cost of a brief loop stall for the
+        ``fsync`` of every write (long on a slow drive) and for the rare
+        Windows-lock retry. A file system without ``fsync`` support is written to
+        without it (:func:`pysaka.utils.fsync_if_supported`).
 
         Returns True on success, False if the write/replace ultimately failed — so
         callers can avoid advancing persisted state past data that never hit disk.
@@ -279,7 +282,7 @@ class SyncManager:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 # On disk before the rename, so a power cut cannot leave a short file.
                 f.flush()
-                os.fsync(f.fileno())
+                fsync_if_supported(f.fileno())
 
             last_err: Optional[Exception] = None
             for attempt in range(retries):

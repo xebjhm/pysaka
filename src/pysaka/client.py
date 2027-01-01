@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -38,7 +39,12 @@ from .exceptions import (
     raise_if_disk_full,
 )
 from .net_policy import as_int_id, media_url_refusal, secure_media_url
-from .utils import get_jwt_remaining_seconds, get_media_extension, media_file_is_present
+from .utils import (
+    fsync_if_supported,
+    get_jwt_remaining_seconds,
+    get_media_extension,
+    media_file_is_present,
+)
 
 logger = structlog.get_logger()
 
@@ -79,6 +85,34 @@ REFRESH_429_MAX_COOLDOWN = 900.0
 # service -> ``time.monotonic()`` deadline. Process-wide for the same reason as above.
 _REFRESH_BLOCKS: dict[str, float] = {}
 _REFRESH_BLOCKS_LOCK = threading.Lock()
+
+# Temp files that a running download of this process is writing. Guarded by the lock.
+_PARTS_IN_USE: set[Path] = set()
+_PARTS_LOCK = threading.Lock()
+
+
+def _claim_part(filepath: Path) -> Path:
+    """A temp file for one download to ``filepath``, used by no other running one.
+
+    ``<name>.part``, or ``<name>.<8 hex digits>.part`` while that one is taken.
+    Give it back with :func:`_release_part`.
+    """
+    part = filepath.with_name(f"{filepath.name}.part")
+    with _PARTS_LOCK:
+        while part in _PARTS_IN_USE:
+            part = filepath.with_name(f"{filepath.name}.{uuid.uuid4().hex[:8]}.part")
+        _PARTS_IN_USE.add(part)
+    return part
+
+
+def _release_part(part: Path) -> None:
+    """Remove ``part`` if it is still there and give its name back."""
+    try:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+    finally:
+        with _PARTS_LOCK:
+            _PARTS_IN_USE.discard(part)
 
 
 def _block_refresh(service: str, retry_after: Optional[float]) -> None:
@@ -1487,7 +1521,7 @@ class Client:
                         size += len(chunk)
                     # On disk before the rename, so a power cut cannot leave a short file.
                     await f.flush()
-                    await asyncio.to_thread(os.fsync, f.fileno())
+                    await asyncio.to_thread(fsync_if_supported, f.fileno())
                 return (
                     200,
                     size,
@@ -1509,15 +1543,19 @@ class Client:
         Download a file to disk safely: stream it to a ``*.part`` temp, fsync, then
         atomically rename. A request fails after ``MEDIA_CONNECT_TIMEOUT`` seconds
         without a connection or ``MEDIA_READ_TIMEOUT`` seconds without a byte; there
-        is no total time limit. Validates the body is non-empty and (when the server sends
-        ``Content-Length`` and no ``Content-Encoding``) matches the declared size.
+        is no total time limit. Calls that run at the same time for one ``filepath``
+        each write a temp file of their own. Validates the body is non-empty and
+        (when the server sends ``Content-Length`` and no ``Content-Encoding``)
+        matches the declared size.
         The length check is skipped when the response carries a
         ``Content-Encoding`` header (e.g. gzip/deflate/br), since aiohttp
         transparently decompresses the body while ``Content-Length`` still
         reflects the compressed wire size. Retries transient failures
-        with a short backoff. On ultimate failure or cancellation leaves NO file
-        behind. A ``*.part`` left by a killed process is not a finished file and is
-        overwritten; a prior 0-byte stub is treated as missing and re-downloaded.
+        with a short backoff. A call that fails or is cancelled leaves no file of
+        its own behind. A ``*.part`` left by a killed process is never taken for a
+        finished file: ``<name>.part`` is overwritten by the next download, a
+        ``<name>.<hex>.part`` stays. A prior 0-byte stub is treated as missing and
+        re-downloaded.
 
         Refuses a URL that :func:`pysaka.net_policy.media_url_refusal` rejects
         (``Download refused`` with the ``reason``; no request is sent) and fetches
@@ -1558,51 +1596,49 @@ class Client:
 
         with disk_full_raises("download"):
             filepath.parent.mkdir(parents=True, exist_ok=True)
-        tmp = filepath.with_name(filepath.name + ".part")
         last_err: Optional[str] = None
         last_err_is_type = False  # last_err is an exception type name, not a reason
         safe_url = _redact_url(url)
 
-        for attempt in range(retries):
-            try:
-                result = await self._get_media(session, url, tmp)
-                if isinstance(result, str):
-                    # A refused redirect is a decision, not a transient error.
-                    logger.warning("Download refused", reason=result)
-                    with contextlib.suppress(OSError):
-                        tmp.unlink(missing_ok=True)
-                    self._unavailable_media[filepath] = result
-                    return False
-                status, size, declared, encoding = result
-                if status != 200:
-                    last_err, last_err_is_type = f"status {status}", False
-                    logger.warning("Download failed", status=status, url=safe_url)
-                elif not size:
-                    last_err, last_err_is_type = "empty body", False
-                elif encoding is None and declared is not None and declared.isdigit() and int(declared) != size:
-                    last_err, last_err_is_type = f"size mismatch got={size} declared={declared}", False
-                else:
-                    os.replace(tmp, filepath)
-                    return True
-            except asyncio.CancelledError:
-                logger.info("Download cancelled", url=safe_url)
-                with contextlib.suppress(OSError):
-                    tmp.unlink(missing_ok=True)
-                raise
-            except Exception as e:  # noqa: BLE001 - transient network errors are retried
-                if is_disk_full(e):  # another attempt cannot succeed
-                    with contextlib.suppress(OSError):
-                        tmp.unlink(missing_ok=True)
-                    raise_if_disk_full(e, "download")
-                # str(e) can embed the signed URL, so only the exception type is kept.
-                last_err, last_err_is_type = type(e).__name__, True
-                logger.warning("Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1)
+        attempt = 0
+        tmp = _claim_part(filepath)
+        try:
+            for attempt in range(retries):
+                try:
+                    result = await self._get_media(session, url, tmp)
+                    if isinstance(result, str):
+                        # A refused redirect is a decision, not a transient error.
+                        logger.warning("Download refused", reason=result)
+                        self._unavailable_media[filepath] = result
+                        return False
+                    status, size, declared, encoding = result
+                    if status != 200:
+                        last_err, last_err_is_type = f"status {status}", False
+                        logger.warning("Download failed", status=status, url=safe_url)
+                    elif not size:
+                        last_err, last_err_is_type = "empty body", False
+                    elif encoding is None and declared is not None and declared.isdigit() and int(declared) != size:
+                        last_err, last_err_is_type = f"size mismatch got={size} declared={declared}", False
+                    else:
+                        os.replace(tmp, filepath)
+                        return True
+                except Exception as e:  # noqa: BLE001 - transient network errors are retried
+                    if is_disk_full(e):  # another attempt cannot succeed
+                        raise_if_disk_full(e, "download")
+                    # str(e) can embed the signed URL, so only the exception type is kept.
+                    last_err, last_err_is_type = type(e).__name__, True
+                    logger.warning(
+                        "Download error (will retry)", url=safe_url, error_type=last_err, attempt=attempt + 1
+                    )
 
-            if attempt < retries - 1:
-                await asyncio.sleep(0.5 * (attempt + 1))
+                if attempt < retries - 1:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        except asyncio.CancelledError:
+            logger.info("Download cancelled", attempt=attempt + 1)
+            raise
+        finally:
+            _release_part(tmp)
 
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
         # error_type only ever holds an exception type; other failures are a reason.
         detail = {"error_type": last_err} if last_err_is_type else {"reason": last_err}
         logger.error("Download ultimately failed", url=safe_url, **detail)

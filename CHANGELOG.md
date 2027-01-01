@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pysaka.StorageFullError` (a subclass of `SakaError`), raised when the drive
   that holds the output is full or the user's quota is used up. The original
   `OSError` is `__cause__`.
+- `BrowserAuth.login(..., on_failure=callback)`: when a login does not finish,
+  `callback` gets `"offline"`, `"closed"`, `"timeout"` or `"error"` before
+  `None` is returned. A window closed while the sign-in page is still loading
+  gives `"closed"`, not `"offline"`. Without it, `login` returns `None` as before.
 
 ### Changed
 - **Breaking:** a full drive now raises `StorageFullError`. Before,
@@ -35,7 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `read()` needs updating.
 - Downloaded media and archive and state files are now fsynced before they are
   renamed into place, so a power cut cannot leave a short file behind a finished
-  name.
+  name. A file system that does not support fsync is written to without it.
+- Downloads that run at the same time for one path now each write their own
+  temp file (`<name>.part`, then `<name>.<hex>.part`), so one can no longer
+  damage or remove the other's file.
 
 ## [0.5.2] - 2027-01-01
 
