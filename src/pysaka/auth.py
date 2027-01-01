@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import os
 from pathlib import Path
-from typing import Any, Optional, TypedDict, Union
+from typing import Any, Callable, Optional, TypedDict, Union
 
 import structlog
 
@@ -68,6 +68,8 @@ class BrowserAuth:
         headless: bool = False,
         user_data_dir: Optional[str] = None,
         channel: Optional[str] = None,
+        *,
+        on_failure: Optional[Callable[[str], None]] = None,
     ) -> Optional[LoginCredentials]:
         """
         Launches browser for login and captures tokens.
@@ -77,6 +79,14 @@ class BrowserAuth:
             headless: Whether to run browser in headless mode.
             user_data_dir: Path to directory for persistent browser session.
             channel: Browser channel (e.g. 'chrome', 'msedge').
+            on_failure: Called once, before None is returned, with why the login
+                did not finish. The first that applies of: ``"offline"`` (loading
+                the sign-in page failed while it was still open, and no token
+                arrived), ``"closed"`` (the page or browser was closed, also
+                while the sign-in page was loading), ``"timeout"`` (the wait ran out),
+                ``"error"`` (anything else). It is not called on success or when
+                an exception is raised, e.g. because the browser could not be
+                launched. An exception it raises is logged and ignored.
 
         Returns:
             Dictionary containing the access token, refresh_token, and cookies,
@@ -172,7 +182,13 @@ class BrowserAuth:
 
             page.on("response", handle_response)
 
+            # What the reason given to `on_failure` is decided from.
+            page_closed = False
+            navigation_failed = False
+
             def handle_close(*_args):
+                nonlocal page_closed
+                page_closed = True
                 # User closed the browser/page before a token was captured.
                 # Fail the wait so login() returns promptly and releases the
                 # caller's lock, instead of hanging until the interactive timeout.
@@ -208,6 +224,8 @@ class BrowserAuth:
                 await page.goto(target_url, timeout=60000)
                 logger.debug(f"Navigated to auth URL: {target_url}")
             except Exception as e:
+                # Closing the window makes a pending load raise too; that is not a failed load.
+                navigation_failed = not page_closed
                 # Only the type: Playwright quotes the full URL, which may hold a sign-in code.
                 logger.warning("Login navigation failed (ignoring)", error_type=type(e).__name__)
 
@@ -247,8 +265,11 @@ class BrowserAuth:
 
             except asyncio.TimeoutError:
                 logger.error("Login timed out.")
+                # Read here, not after the cleanup: closing the browser fires the close events too.
+                reason = "closed" if page_closed else "timeout"
             except Exception as e:
                 logger.error("Login failed", error_type=type(e).__name__)
+                reason = "closed" if page_closed else "error"
             finally:
                 # Single cleanup site for every path (success, timeout, error).
                 # Best-effort: a teardown error must never propagate out of a
@@ -261,6 +282,14 @@ class BrowserAuth:
                 except Exception as close_err:
                     logger.debug("Browser close failed (non-fatal)", error_type=type(close_err).__name__)
 
+            if navigation_failed and "access_token" not in captured_data:
+                reason = "offline"
+            logger.info("Login did not finish", group=group.value, reason=reason)
+            if on_failure is not None:
+                try:
+                    on_failure(reason)
+                except Exception as callback_err:
+                    logger.warning("Login failure callback failed", error_type=type(callback_err).__name__)
             return None
 
     @staticmethod
