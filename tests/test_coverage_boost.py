@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from conftest import stream_response
 
 from pysaka import ApiError, Group
 from pysaka.auth import BrowserAuth
@@ -15,10 +16,7 @@ from pysaka.credentials import KeyringStore, TokenManager
 @pytest.mark.asyncio
 async def test_client_download_file_success(client, mock_session, tmp_path):
     """Download writes the body via atomic .part rename."""
-    resp = mock_session.get.return_value.__aenter__.return_value
-    resp.status = 200
-    resp.read = AsyncMock(return_value=b"file_content")
-    resp.headers = {}
+    mock_session.get.return_value.__aenter__.return_value = stream_response(b"file_content")
     dest = tmp_path / "file.jpg"
     ok = await client.download_file(mock_session, "http://example.com/file.jpg", dest)
     assert ok is True

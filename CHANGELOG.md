@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   network error, a timeout or a 5xx: up to 3 tries, 2 s and then 4 s apart.
   Before, the first such failure raised `ApiError`; now it is raised after the
   last try. It still never returns a partial timeline.
+- `Client.download_file` now streams the body to the `*.part` file instead of
+  holding the whole file in memory. A request fails after 30 s without a
+  connection or 60 s without a byte (then retried as before) and has no total
+  time limit; before, the session's timeout applied, which by default cut off
+  any download after 5 minutes. The response must support
+  `content.iter_chunked`; code that fakes the session in tests and only provides
+  `read()` needs updating.
+- Downloaded media and archive and state files are now fsynced before they are
+  renamed into place, so a power cut cannot leave a short file behind a finished
+  name.
 
 ## [0.5.2] - 2027-01-01
 

@@ -30,6 +30,14 @@ MEDIA_GIVE_UP_INTERVAL = 20 * 3600.0
 TIMELINE_PAGE_RETRIES = 3
 TIMELINE_PAGE_RETRY_DELAY = 2.0
 
+# ``Client.download_file``: seconds to open a connection and seconds without a single byte
+# before a request fails. There is no total limit, so time spent waiting for a free
+# connection is not counted and a large file on a slow line is not cut off. The body is
+# written to disk in chunks of at most this many bytes.
+MEDIA_CONNECT_TIMEOUT = 30.0
+MEDIA_READ_TIMEOUT = 60.0
+MEDIA_CHUNK_BYTES = 64 * 1024
+
 
 # =============================================================================
 # Blog Sync Configuration (re-exported from blog.config for convenience)

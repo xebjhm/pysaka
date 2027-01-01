@@ -188,6 +188,12 @@ the seconds left (`None` when not blocked). Logging: `Timeline requests blocked`
 - **timestamp**: (Optional) Reserved, not used.
 - **retries**: Most attempts for one file before giving up.
 - **Returns**: `True` if success/exists.
+- **Writing**: the body is streamed to `<filepath>.part`, fsynced and then renamed to `filepath`. A failed or
+  cancelled download leaves neither file; a `.part` left by a killed process is not treated as downloaded and is
+  overwritten by the next download.
+- **Timeouts**: each request fails after 30 s without a connection or 60 s without a byte
+  (`MEDIA_CONNECT_TIMEOUT`, `MEDIA_READ_TIMEOUT` in `pysaka.config`), and is then retried. There is no total
+  limit, and the session's own timeout does not apply.
 - **Reason**: `take_unavailable_reason(filepath, *, include_conditional: bool = False) -> Optional[str]`
   tells, once, why the last download to `filepath` can never succeed: `http_404`, `http_410` or the
   `reason` of a refusal (below). `None` after a success and after a failure that may pass (403, 5xx, a

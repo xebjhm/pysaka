@@ -18,7 +18,13 @@ import aiofiles
 import aiohttp
 import structlog
 
-from .config import TIMELINE_PAGE_RETRIES, TIMELINE_PAGE_RETRY_DELAY
+from .config import (
+    MEDIA_CHUNK_BYTES,
+    MEDIA_CONNECT_TIMEOUT,
+    MEDIA_READ_TIMEOUT,
+    TIMELINE_PAGE_RETRIES,
+    TIMELINE_PAGE_RETRY_DELAY,
+)
 from .credentials import get_token_manager
 from .exceptions import (
     ApiError,
@@ -1446,20 +1452,22 @@ class Client:
     _MAX_MEDIA_REDIRECTS = 3
 
     async def _get_media(
-        self, session: aiohttp.ClientSession, url: str
-    ) -> Union[tuple[int, bytes, Optional[str], Optional[str]], str]:
-        """GET ``url``, following up to ``_MAX_MEDIA_REDIRECTS`` redirects by hand.
+        self, session: aiohttp.ClientSession, url: str, part: Path
+    ) -> Union[tuple[int, int, Optional[str], Optional[str]], str]:
+        """GET ``url`` into ``part``, following up to ``_MAX_MEDIA_REDIRECTS`` redirects by hand.
 
         Each redirect target must pass :func:`pysaka.net_policy.media_url_refusal`
-        (``http://`` is upgraded). Returns ``(status, body, content_length,
-        content_encoding)`` of the final response (body empty unless the status
-        is 200), or a refusal code: ``redirect_<code>``,
-        ``redirect_without_location`` or ``redirect_limit``. Network errors
-        propagate.
+        (``http://`` is upgraded). The body of a 200 is streamed to ``part`` and
+        fsynced; any other status writes nothing. Returns ``(status, size,
+        content_length, content_encoding)`` of the final response (``size`` is the
+        number of bytes written), or a refusal code: ``redirect_<code>``,
+        ``redirect_without_location`` or ``redirect_limit``. Network, timeout and
+        file errors propagate and may leave ``part`` behind.
         """
         current = url
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=MEDIA_CONNECT_TIMEOUT, sock_read=MEDIA_READ_TIMEOUT)
         for _ in range(self._MAX_MEDIA_REDIRECTS + 1):
-            async with session.get(current, allow_redirects=False) as resp:
+            async with session.get(current, allow_redirects=False, timeout=timeout) as resp:
                 if resp.status in self._MEDIA_REDIRECT_STATUSES:
                     location = resp.headers.get("Location")
                     if not location:
@@ -1471,11 +1479,18 @@ class Client:
                     current = secure_media_url(target)
                     continue
                 if resp.status != 200:
-                    return resp.status, b"", None, None
-                data = await resp.read()
+                    return resp.status, 0, None, None
+                size = 0
+                async with aiofiles.open(part, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(MEDIA_CHUNK_BYTES):
+                        await f.write(chunk)
+                        size += len(chunk)
+                    # On disk before the rename, so a power cut cannot leave a short file.
+                    await f.flush()
+                    await asyncio.to_thread(os.fsync, f.fileno())
                 return (
                     200,
-                    data,
+                    size,
                     resp.headers.get("Content-Length"),
                     resp.headers.get("Content-Encoding"),
                 )
@@ -1491,15 +1506,18 @@ class Client:
         retries: int = 3,
     ) -> bool:
         """
-        Download a file to disk safely: write to a ``*.part`` temp then atomically
-        rename. Validates the body is non-empty and (when the server sends
+        Download a file to disk safely: stream it to a ``*.part`` temp, fsync, then
+        atomically rename. A request fails after ``MEDIA_CONNECT_TIMEOUT`` seconds
+        without a connection or ``MEDIA_READ_TIMEOUT`` seconds without a byte; there
+        is no total time limit. Validates the body is non-empty and (when the server sends
         ``Content-Length`` and no ``Content-Encoding``) matches the declared size.
         The length check is skipped when the response carries a
         ``Content-Encoding`` header (e.g. gzip/deflate/br), since aiohttp
         transparently decompresses the body while ``Content-Length`` still
         reflects the compressed wire size. Retries transient failures
-        with a short backoff. On ultimate failure leaves NO file behind — a prior
-        truncated/0-byte stub is treated as missing and re-downloaded.
+        with a short backoff. On ultimate failure or cancellation leaves NO file
+        behind. A ``*.part`` left by a killed process is not a finished file and is
+        overwritten; a prior 0-byte stub is treated as missing and re-downloaded.
 
         Refuses a URL that :func:`pysaka.net_policy.media_url_refusal` rejects
         (``Download refused`` with the ``reason``; no request is sent) and fetches
@@ -1547,7 +1565,7 @@ class Client:
 
         for attempt in range(retries):
             try:
-                result = await self._get_media(session, url)
+                result = await self._get_media(session, url, tmp)
                 if isinstance(result, str):
                     # A refused redirect is a decision, not a transient error.
                     logger.warning("Download refused", reason=result)
@@ -1555,19 +1573,22 @@ class Client:
                         tmp.unlink(missing_ok=True)
                     self._unavailable_media[filepath] = result
                     return False
-                status, data, declared, encoding = result
+                status, size, declared, encoding = result
                 if status != 200:
                     last_err, last_err_is_type = f"status {status}", False
                     logger.warning("Download failed", status=status, url=safe_url)
-                elif not data:
+                elif not size:
                     last_err, last_err_is_type = "empty body", False
-                elif encoding is None and declared is not None and declared.isdigit() and int(declared) != len(data):
-                    last_err, last_err_is_type = f"size mismatch got={len(data)} declared={declared}", False
+                elif encoding is None and declared is not None and declared.isdigit() and int(declared) != size:
+                    last_err, last_err_is_type = f"size mismatch got={size} declared={declared}", False
                 else:
-                    async with aiofiles.open(tmp, "wb") as f:
-                        await f.write(data)
                     os.replace(tmp, filepath)
                     return True
+            except asyncio.CancelledError:
+                logger.info("Download cancelled", url=safe_url)
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
             except Exception as e:  # noqa: BLE001 - transient network errors are retried
                 if is_disk_full(e):  # another attempt cannot succeed
                     with contextlib.suppress(OSError):

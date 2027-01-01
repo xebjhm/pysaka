@@ -277,6 +277,9 @@ class SyncManager:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+                # On disk before the rename, so a power cut cannot leave a short file.
+                f.flush()
+                os.fsync(f.fileno())
 
             last_err: Optional[Exception] = None
             for attempt in range(retries):
