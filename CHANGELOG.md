@@ -11,10 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SyncManager.save_owed_media(queue)`, `load_owed_media()` and
   `clear_owed_media()`: keep the media queue on disk
   (`media_owed.json` in the output directory), so that a run that stopped while
-  downloading can finish those files first next time. The loaded items work with
-  `process_media_queue`, `settle_media_run` and `MediaCursorTracker`; files
-  already on disk, expired URLs and bad entries are left out and counted. The
-  file holds signed media URLs.
+  downloading can finish those files first next time. `load_owed_media` returns
+  the downloadable `items`, the `expired_items` (still owed) and `complete`;
+  build a `MediaCursorTracker` from both lists, and only when `complete` is
+  true. Files already on disk and bad entries are left out and counted. The file
+  holds signed media URLs. See `docs/API.md`.
 - `pysaka.url_lifetime_seconds(url)`: the seconds until a signed URL's
   `Expires`, or `None` when it has none.
 - `pysaka.StorageFullError` (a subclass of `SakaError`), raised when the drive
@@ -35,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SyncManager.update_sync_state`); older versions ignore it.
 
 ### Changed
+- `Client.download_file` now returns `False` when the folder of the file cannot
+  be created (e.g. a file is in its place). Before, the `OSError` was raised and
+  ended the whole `process_media_queue` call. A full drive still raises.
 - **Breaking:** a full drive now raises `StorageFullError`. Before,
   `Client.download_file` retried and returned `False`, and archive or state
   writes returned `False` (so `SyncManager.sync_member` returned 0 and

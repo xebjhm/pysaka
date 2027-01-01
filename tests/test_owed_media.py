@@ -2,6 +2,8 @@
 
 import errno
 import json
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,7 +19,16 @@ from pysaka.exceptions import StorageFullError
 from pysaka.manager import MediaCursorTracker, MediaRun, SyncManager
 
 ROWS = [_photo(1, T1), _photo(2, T2), _photo(3, T3)]
-NOTHING_OWED = {"items": [], "total": 0, "saved": 0, "expired": 0, "refused": 0}
+NOTHING_OWED = {
+    "items": [],
+    "expired_items": [],
+    "total": 0,
+    "saved": 0,
+    "expired": 0,
+    "refused": 0,
+    "complete": True,
+}
+REFUSED_ONE = {**NOTHING_OWED, "total": 1, "refused": 1, "complete": False}
 GOOD = {"url": "https://cdn.example.com/1.jpg", "path": "messages/花子/1.jpg", "timestamp": None}
 
 
@@ -47,7 +58,7 @@ def _write(manager, text):
 
 
 def _write_items(manager, *items):
-    _write(manager, json.dumps({"version": 1, "items": list(items)}, ensure_ascii=False))
+    _write(manager, json.dumps({"version": 1, "complete": True, "items": list(items)}, ensure_ascii=False))
 
 
 def test_lifetime_reads_the_expires_value():
@@ -101,7 +112,27 @@ async def test_links_past_their_time_are_left_out(manager, time_machine):
 
     loaded = manager.load_owed_media()
 
-    assert loaded == {**NOTHING_OWED, "total": 3, "expired": 3}
+    assert (loaded["total"], loaded["expired"], loaded["items"], loaded["complete"]) == (3, 3, [], True)
+    assert [item["message_id"] for item in loaded["expired_items"]] == [1, 2, 3]
+    assert all(isinstance(item["path"], Path) for item in loaded["expired_items"])
+
+
+async def test_an_expired_file_keeps_the_cursor_held_while_the_others_arrive(manager, time_machine):
+    time_machine.move_to(START, tick=False)
+    manager.output_dir.mkdir(parents=True)
+    past = int(START.timestamp()) - 1
+    rows = [{**ROWS[0], "file": f"{ROWS[0]['file']}?Expires={past}"}, *ROWS[1:]]
+    manager.save_owed_media(await _sync(manager, rows))
+    again = SyncManager(manager.client, manager.output_dir)
+    loaded = again.load_owed_media()
+    assert loaded["complete"] is True
+    tracker = MediaCursorTracker(again, loaded["items"] + loaded["expired_items"])
+
+    await again.process_media_queue(_session(200, b"JPEG"), loaded["items"])
+
+    assert tracker.settle(loaded["items"]) == {"advanced": 0, "released": 0, "held": 1}
+    assert again.sync_state[KEY]["last_sync_ts"] == T1
+    assert again.sync_state[KEY]["media_hold_release_ts"] == T3
 
 
 async def test_lifetimes_are_logged_as_numbers_only(manager, queue, time_machine):
@@ -135,14 +166,47 @@ async def test_item_outside_the_output_directory_is_not_saved(manager, queue, tm
     with capture_logs() as logs:
         assert manager.save_owed_media(queue) is True
 
-    assert [e["count"] for e in logs if e["event"] == "owed_media_not_saved"] == [1]
-    assert manager.load_owed_media()["items"] == queue[1:]
+    assert [(e["reason"], e["count"]) for e in logs if e["event"] == "owed_media_not_saved"] == [
+        ("outside_output_dir", 1)
+    ]
+    loaded = manager.load_owed_media()
+    assert loaded["items"] == queue[1:] and loaded["complete"] is False
+
+
+async def test_items_without_a_usable_path_are_counted_by_reason(manager, queue):
+    del queue[0]["path"]
+    queue[1]["path"] = 5
+
+    with capture_logs() as logs:
+        manager.save_owed_media(queue)
+
+    assert [(e["reason"], e["count"]) for e in logs if e["event"] == "owed_media_not_saved"] == [
+        ("no_path", 1),
+        ("bad_path", 1),
+    ]
+    assert manager.load_owed_media()["complete"] is False
+
+
+@pytest.mark.parametrize("said", [{}, {"complete": False}, {"complete": "yes"}])
+def test_list_that_does_not_say_it_is_complete_is_not(manager, said):
+    _write(manager, json.dumps({"version": 1, "items": [], **said}))
+
+    assert manager.load_owed_media() == {**NOTHING_OWED, "complete": False}
+
+
+def test_duplicate_entries_are_both_kept(manager):
+    # The queue comes back as it was saved; process_media_queue and the tracker take shared paths.
+    _write_items(manager, GOOD, GOOD)
+
+    loaded = manager.load_owed_media()
+
+    assert len(loaded["items"]) == 2 and loaded["complete"] is True
 
 
 def test_entry_pointing_outside_the_archive_is_refused(manager):
     _write_items(manager, {**GOOD, "path": "../../x"})
 
-    assert manager.load_owed_media() == {**NOTHING_OWED, "total": 1, "refused": 1}
+    assert manager.load_owed_media() == REFUSED_ONE
 
 
 @pytest.mark.parametrize(
@@ -173,29 +237,52 @@ def test_entry_pointing_outside_the_archive_is_refused(manager):
         {**GOOD, "state_key": "7_42"},
         {**GOOD, "message_id": 1, "state_key": 7},
         {**GOOD, "message_id": 1, "state_key": "room"},
+        {**GOOD, "path": "sync_state.json"},
+        {**GOOD, "path": "other/1.jpg"},
+        {**GOOD, "path": "messages"},
+        {**GOOD, "path": "messages/file/1.jpg"},  # "file" is a file
+        {**GOOD, "path": "messages/file/deeper/1.jpg"},
+        {**GOOD, "message_id": 1, "member_dir": "messages/other"},
+        {**GOOD, "message_id": 1, "member_dir": GOOD["path"]},
+        {**GOOD, "message_id": 1, "member_dir": "."},
+        {**GOOD, "path": "C:/x.jpg"},
+        {**GOOD, "path": "C:\\x.jpg"},
+        {**GOOD, "path": "//server/share/x.jpg"},
+        {**GOOD, "path": "\\\\server\\share\\x.jpg"},
     ],
 )
 def test_malformed_entry_is_refused_and_the_others_are_kept(manager, bad):
-    manager.output_dir.mkdir(parents=True)
+    (manager.output_dir / "messages").mkdir(parents=True)
+    (manager.output_dir / "messages" / "file").write_bytes(b"x")
     # Written with ASCII escapes, so that a lone surrogate can be in the file.
-    _write(manager, json.dumps({"version": 1, "items": [bad, GOOD]}))
+    _write(manager, json.dumps({"version": 1, "complete": True, "items": [bad, GOOD]}))
 
     loaded = manager.load_owed_media()
 
-    assert (loaded["total"], loaded["refused"]) == (2, 1)
+    assert (loaded["total"], loaded["refused"], loaded["complete"]) == (2, 1, False)
     assert loaded["items"] == [{**GOOD, "path": manager.output_dir / GOOD["path"]}]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reports an over-long name differently")
+def test_folder_name_too_long_to_exist_is_refused(manager):
+    (manager.output_dir / "messages").mkdir(parents=True)
+    _write_items(manager, {**GOOD, "path": f"messages/{'a' * 300}/1.jpg"})
+
+    assert manager.load_owed_media() == REFUSED_ONE
+
+
 def test_path_that_leaves_through_a_link_is_refused(manager, tmp_path):
-    manager.output_dir.mkdir(parents=True)
+    (manager.output_dir / "messages").mkdir(parents=True)
     (tmp_path / "outside").mkdir()
     try:
-        (manager.output_dir / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+        (manager.output_dir / "messages" / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
     except OSError:
         pytest.skip("symlinks are not available")
-    _write_items(manager, {**GOOD, "path": "link/x.jpg"}, {**GOOD, "message_id": 1, "member_dir": "link"})
+    _write_items(
+        manager, {**GOOD, "path": "messages/link/x.jpg"}, {**GOOD, "message_id": 1, "member_dir": "messages/link"}
+    )
 
-    assert manager.load_owed_media() == {**NOTHING_OWED, "total": 2, "refused": 2}
+    assert manager.load_owed_media() == {**NOTHING_OWED, "total": 2, "refused": 2, "complete": False}
 
 
 @pytest.mark.parametrize(
@@ -225,6 +312,19 @@ async def test_no_file_and_clear(manager, queue):
     manager.clear_owed_media()
 
     assert not _owed_file(manager).exists()
+
+
+def test_clear_removes_the_temp_files_of_a_killed_save(manager):
+    _write(manager, "{}")
+    leftover = manager.output_dir / "media_owed.0123abcd.tmp"
+    other = manager.output_dir / "sync_state.0123abcd.tmp"
+    leftover.write_text("signed links", encoding="utf-8")
+    other.write_text("x", encoding="utf-8")
+
+    manager.clear_owed_media()
+
+    assert not _owed_file(manager).exists() and not leftover.exists()
+    assert other.exists()
 
 
 def test_failed_write_read_and_removal_are_not_raised(manager):
@@ -258,6 +358,39 @@ async def test_dead_links_count_nothing_and_the_cursor_still_holds(manager, queu
 
     assert again.settle_media_run(run) == {"held": 3, "fetched": 0, "counted": 0}
     assert again.sync_state[KEY]["last_sync_ts"] == T1
+
+    # The next history read starts there and queues the files again, with their fresh links.
+    fresh = [{**row, "file": f"{row['file']}?sig=fresh"} for row in ROWS]
+    again.client.get_messages = AsyncMock(return_value=fresh)
+    requeued = await _sync(again, None)
+
+    assert again.client.get_messages.await_args.kwargs["since_ts"] == T1
+    assert [item["url"] for item in requeued] == [row["file"] for row in fresh]
+
+
+async def test_folder_that_cannot_be_created_fails_only_its_own_item(manager, monkeypatch):
+    monkeypatch.setattr(manager_module, "get_media_dimensions", lambda path, media_type: (10, 20))
+    member_dir = manager.output_dir / "messages" / "花子"
+    member_dir.mkdir(parents=True)
+    (member_dir / "file").write_bytes(b"x")
+    good = {
+        "url": "https://cdn.example.com/1.jpg?sig=SECRET",
+        "path": member_dir / "picture" / "1.jpg",
+        "timestamp": T1,
+        "message_id": 1,
+        "media_type": "picture",
+        "member_dir": member_dir,
+    }
+    bad = {**good, "path": member_dir / "file" / "2.jpg", "message_id": 2}
+    done: list[bool] = []
+
+    with capture_logs() as logs:
+        metadata = await manager.process_media_queue(_session(200, b"JPEG"), [bad, good], item_callback=done.append)
+
+    assert metadata == {member_dir: {1: {"width": 10, "height": 20}}}
+    assert good["path"].read_bytes() == b"JPEG" and sorted(done) == [False, True]
+    assert [e["event"] for e in logs] == ["Download folder not created"]
+    assert "SECRET" not in str(logs)
 
 
 async def test_owed_files_that_arrive_release_the_cursor(manager, queue):

@@ -1592,6 +1592,8 @@ class Client:
 
         Returns:
             True if a non-empty file exists at ``filepath`` afterward, else False.
+            False, without a request, also when the folder of ``filepath`` cannot
+            be created (``Download folder not created``).
             When the last answer said the file does not exist (404, 410) or the
             URL was refused, :meth:`take_unavailable_reason` tells which; it
             tells a last answer of 403 only when asked for it.
@@ -1614,8 +1616,13 @@ class Client:
             return False
         url = secure_media_url(url)
 
-        with disk_full_raises("download"):
-            filepath.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with disk_full_raises("download"):
+                filepath.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            # E.g. a file where the folder belongs: this download fails, the others of a queue go on.
+            logger.error("Download folder not created", error_type=type(e).__name__)
+            return False
         last_err: Optional[str] = None
         last_err_is_type = False  # last_err is an exception type name, not a reason
         safe_url = _redact_url(url)

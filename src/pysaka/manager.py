@@ -10,6 +10,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, Callable, Literal, Optional, TypeVar
 
 import aiofiles
@@ -2840,9 +2841,12 @@ class SyncManager:
         Writes ``<output_dir>/media_owed.json`` (``OWED_MEDIA_FILE``), replacing the
         list saved before: ``{"version": 1, "saved_at": <UTC ISO>, "items": [...]}``,
         each item with all of its keys, ``path`` and ``member_dir`` relative to
-        ``output_dir``. An item without a ``path``, or whose ``path`` or
-        ``member_dir`` is not below ``output_dir``, is left out (``owed_media_not_saved``
-        with its ``count``). The file holds the signed media URLs: it stays in the
+        ``output_dir``, plus ``"complete": <bool>``. An item without a ``path``, with
+        a ``path`` or ``member_dir`` that is not a path, or with one that is not
+        below ``output_dir``, is left out: ``complete`` is then False, and
+        ``owed_media_not_saved`` gives a ``count`` per ``reason`` (``no_path``,
+        ``bad_path``, ``outside_output_dir``). Save the whole queue: a loaded list
+        is taken to hold every file that holds a cursor back. The file holds the signed media URLs: it stays in the
         archive folder and is removed by :meth:`clear_owed_media`. Logs
         ``media_url_lifetime`` (seconds until the URLs of ``queue`` expire, see
         :func:`pysaka.url_lifetime_seconds`). Blocking.
@@ -2862,40 +2866,78 @@ class SyncManager:
             unknown=len(lifetimes) - len(known),
         )
         items: list[dict[str, Any]] = []
+        left_out = {"no_path": 0, "bad_path": 0, "outside_output_dir": 0}
         for item in queue:
+            if "path" not in item:
+                left_out["no_path"] += 1
+                continue
             stored = dict(item)
             try:
                 stored["path"] = Path(item["path"]).relative_to(self.output_dir).as_posix()
                 if item.get("member_dir") is not None:
                     stored["member_dir"] = Path(item["member_dir"]).relative_to(self.output_dir).as_posix()
-            except (KeyError, TypeError, ValueError):
+            except TypeError:
+                left_out["bad_path"] += 1
+                continue
+            except ValueError:
+                left_out["outside_output_dir"] += 1
                 continue
             items.append(stored)
-        if len(items) < len(queue):
-            logger.warning("owed_media_not_saved", reason="outside_output_dir", count=len(queue) - len(items))
-        document = {"version": 1, "saved_at": datetime.now(timezone.utc).isoformat(), "items": items}
+        for reason, count in left_out.items():
+            if count:
+                logger.warning("owed_media_not_saved", reason=reason, count=count)
+        document = {
+            "version": 1,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "complete": len(items) == len(queue),
+            "items": items,
+        }
         return self._atomic_write_json(self.output_dir / self.OWED_MEDIA_FILE, document)
 
     def load_owed_media(self) -> dict[str, Any]:
-        """The media that :meth:`save_owed_media` saved and that can still be downloaded.
+        """The media that :meth:`save_owed_media` saved and that is still owed.
 
-        The items go to :meth:`process_media_queue`, :meth:`settle_media_run` and
-        :class:`MediaCursorTracker` like freshly queued ones. The file is not
-        changed. It is treated as untrusted: a bad entry is refused, never raised.
+        ``items`` go to :meth:`process_media_queue` and :meth:`settle_media_run`
+        like freshly queued ones. ``expired_items`` are still owed too, but their
+        URL is past its ``Expires``, so there is nothing to download from it. Build
+        a tracker only when ``complete`` is True, and from both lists::
+
+            MediaCursorTracker(manager, loaded["items"] + loaded["expired_items"])
+
+        A file the tracker does not know cannot hold a cursor. When ``complete`` is
+        False, download ``items`` without a tracker: the cursor stays held, and the
+        next history read queues everything again.
+
+        The file is not changed. It is treated as untrusted: a bad entry is
+        refused, never raised.
 
         Returns:
-            ``{"items": [...], "total": n, "saved": n, "expired": n, "refused": n}``.
-            ``items`` have the saved keys, ``path`` and ``member_dir`` as ``Path``
-            below ``output_dir``. ``total`` counts the entries of the file and the
-            others those left out: ``saved`` the file is already on disk,
-            ``expired`` the URL is past its ``Expires``, ``refused`` the entry is
-            malformed or its ``path`` or ``member_dir`` is absolute, holds ``..``
-            or resolves (links followed) to somewhere not below ``output_dir``.
-            All zero when there is no file, or when it cannot be read, is not such
-            a document or has another version (``owed_media_unreadable`` with a
-            ``reason``). Blocking (looks at the disk).
+            ``{"items": [...], "expired_items": [...], "total": n, "saved": n,
+            "expired": n, "refused": n, "complete": bool}``. Both lists have the
+            saved keys, ``path`` and ``member_dir`` as ``Path`` below
+            ``output_dir``; entries saved twice are returned twice. ``total`` counts
+            the entries of the file, ``saved`` those whose file is already on disk
+            (in neither list), ``expired`` those in ``expired_items``. ``refused``
+            counts the entries that are malformed, whose ``path`` or ``member_dir``
+            is absolute, holds ``..`` or resolves (links followed) to somewhere not
+            below ``output_dir/messages``, whose ``path`` is not below its
+            ``member_dir``, or whose folder cannot exist (a file in the way, or
+            checking it fails). ``complete`` is False when an entry was refused, or
+            the file does not say ``"complete": true`` (the save left items out).
+            Without a list (no file, or it cannot be read, is not such a document
+            or has another version: ``owed_media_unreadable`` with a ``reason``)
+            both lists are empty, the counts zero and ``complete`` True. Blocking
+            (looks at the disk).
         """
-        result: dict[str, Any] = {"items": [], "total": 0, "saved": 0, "expired": 0, "refused": 0}
+        result: dict[str, Any] = {
+            "items": [],
+            "expired_items": [],
+            "total": 0,
+            "saved": 0,
+            "expired": 0,
+            "refused": 0,
+            "complete": True,
+        }
         try:
             with open(self.output_dir / self.OWED_MEDIA_FILE, encoding="utf-8") as f:
                 document = json.load(f)
@@ -2915,9 +2957,9 @@ class SyncManager:
             return result
 
         result["total"] = len(entries)
-        root = self.output_dir.resolve()
+        messages_root = self.output_dir.resolve() / "messages"
         for entry in entries:
-            item = self._owed_item(entry, root)
+            item = self._owed_item(entry, messages_root)
             if item is None:
                 result["refused"] += 1
                 continue
@@ -2927,8 +2969,10 @@ class SyncManager:
             lifetime = url_lifetime_seconds(item["url"])
             if lifetime is not None and lifetime <= 0:
                 result["expired"] += 1
+                result["expired_items"].append(item)
                 continue
             result["items"].append(item)
+        result["complete"] = result["refused"] == 0 and document.get("complete") is True
         logger.info(
             "owed_media_loaded",
             total=result["total"],
@@ -2936,11 +2980,12 @@ class SyncManager:
             saved=result["saved"],
             expired=result["expired"],
             refused=result["refused"],
+            complete=result["complete"],
         )
         return result
 
     def _owed_item(self, entry: Any, root: Path) -> Optional[dict[str, Any]]:
-        """The queue item of one saved entry, or None when it is malformed or leaves ``root``."""
+        """The queue item of one saved entry, or None when it is malformed or not below ``root``."""
         if not isinstance(entry, dict) or "timestamp" not in entry:
             return None
         url = entry.get("url")
@@ -2969,13 +3014,17 @@ class SyncManager:
         item = {**entry, "path": path}
         if has_member_dir:
             member_dir = self._owed_path(entry["member_dir"], root)
-            if member_dir is None:
+            if member_dir is None or not is_contained(path.resolve(), member_dir.resolve(), strict=True):
                 return None
             item["member_dir"] = member_dir
         return item
 
     def _owed_path(self, value: Any, root: Path) -> Optional[Path]:
-        """``output_dir / value`` for a saved relative path that stays below ``root``, else None."""
+        """``output_dir / value`` for a saved relative path, else None.
+
+        None unless it resolves to somewhere below ``root`` and its nearest
+        existing ancestor is a folder.
+        """
         if not isinstance(value, str) or "\x00" in value:
             return None
         relative = Path(value)
@@ -2985,20 +3034,33 @@ class SyncManager:
         try:
             value.encode("utf-8")  # a lone surrogate cannot name a file
             # Resolved, so that a link inside the archive cannot lead out of it.
-            inside = is_contained(path.resolve(), root, strict=True)
+            if not is_contained(path.resolve(), root, strict=True):
+                return None
+            for parent in path.parents:
+                try:
+                    mode = parent.stat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    continue  # not created yet, or below a file: look further up
+                return path if S_ISDIR(mode) else None
         except (OSError, ValueError, RuntimeError):  # RuntimeError: a link loop
             return None
-        return path if inside else None
+        return None
 
     def clear_owed_media(self) -> None:
         """Remove the list saved by :meth:`save_owed_media`, if there is one.
 
-        A failure is logged (``owed_media_not_cleared``), not raised.
+        Also removes the temp files (``media_owed.<8 hex digits>.tmp``, signed URLs
+        too) that a process killed during a save left. A failure is logged
+        (``owed_media_not_cleared``), not raised.
         """
-        try:
-            (self.output_dir / self.OWED_MEDIA_FILE).unlink(missing_ok=True)
-        except OSError as e:
-            logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
+        target = self.output_dir / self.OWED_MEDIA_FILE
+        # The temp names of _atomic_write_json.
+        leftovers = self.output_dir.glob(f"{target.stem}.{'[0-9a-f]' * 8}.tmp")
+        for file in (target, *leftovers):
+            try:
+                file.unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning("owed_media_not_cleared", error_type=type(e).__name__)
 
     async def update_message_metadata(self, messages_file: Path, metadata: dict[int, dict[str, Any]]) -> None:
         """
